@@ -179,7 +179,7 @@
     <string name="template_save_button">保存</string>
     <string name="remote_template_injected_only">仅已注入应用</string>
     <string name="remote_template_all_apps">所有应用</string>
-    <string name="remote_template_redirect_item">%s → %s</string>
+    <string name="remote_template_redirect_item">%1$s → %2$s</string>
     <string name="remote_template_redirect_resolved">↳ %s</string>
     <string name="remote_template_allow_paths">放行路径：%s</string>
     <string name="remote_diagnostic">诊断</string>

@@ -158,7 +158,7 @@
     <string name="template_save_button">儲存</string>
     <string name="remote_template_injected_only">僅已注入應用</string>
     <string name="remote_template_all_apps">所有應用</string>
-    <string name="remote_template_redirect_item">%s → %s</string>
+    <string name="remote_template_redirect_item">%1$s → %2$s</string>
     <string name="remote_template_redirect_resolved">↳ %s</string>
     <string name="remote_template_allow_paths">放行路徑：%s</string>
     <string name="remote_diagnostic">診斷</string>
