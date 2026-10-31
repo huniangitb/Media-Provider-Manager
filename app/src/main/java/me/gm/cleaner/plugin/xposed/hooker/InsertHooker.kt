@@ -245,8 +245,8 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
                     ?: return
                 val volumePath = getVolumePath.invoke(thisObject, resolvedVolumeName) as File
 
-                val fileUtilsClass = Class.forName(
-                    "com.android.providers.media.util.FileUtils", false, service.classLoader
+                val fileUtilsClass = MediaProviderHooker.findClassCached(
+                    "com.android.providers.media.util.FileUtils", service.classLoader
                 )
                 val isFuseThread = findMethodUp(thisObject.javaClass, "isFuseThread")
                     ?: return

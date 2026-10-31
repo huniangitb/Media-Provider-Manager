@@ -429,14 +429,13 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         try {
-            val databaseUtilsClass = Class.forName(
-                "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
+            val databaseUtilsClass = MediaProviderHooker.findClassCached(
+                "com.android.providers.media.util.DatabaseUtils", service.classLoader
             )
-            val resolveQueryArgs = databaseUtilsClass.getDeclaredMethod(
-                "resolveQueryArgs", Bundle::class.java, Consumer::class.java,
-                Function::class.java
-            )
-            resolveQueryArgs.isAccessible = true
+            val resolveQueryArgs = findMethodUp(
+                databaseUtilsClass, "resolveQueryArgs",
+                Bundle::class.java, Consumer::class.java, Function::class.java,
+            ) ?: return
             val thisObj = chain.thisObject ?: return
             resolveQueryArgs.invoke(null, query, honoredArgs,
                 Function<String, String> { t ->
@@ -458,22 +457,19 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             val getTargetSdk = findMethodUp(thisObj.javaClass, "getCallingPackageTargetSdkVersion")
             if (getTargetSdk == null) return
             val targetSdkVersion = getTargetSdk.invoke(thisObj) as Int
-            val databaseUtilsClass = Class.forName(
-                "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
+            val databaseUtilsClass = MediaProviderHooker.findClassCached(
+                "com.android.providers.media.util.DatabaseUtils", service.classLoader
             )
             if (targetSdkVersion < Build.VERSION_CODES.R) {
-                val recoverAbusiveSortOrder = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSortOrder", Bundle::class.java)
-                recoverAbusiveSortOrder.isAccessible = true
-                recoverAbusiveSortOrder.invoke(null, query)
+                findMethodUp(databaseUtilsClass, "recoverAbusiveSortOrder", Bundle::class.java)
+                    ?.invoke(null, query)
 
-                val recoverAbusiveLimit = databaseUtilsClass.getDeclaredMethod("recoverAbusiveLimit", Uri::class.java, Bundle::class.java)
-                recoverAbusiveLimit.isAccessible = true
-                recoverAbusiveLimit.invoke(null, uri, query)
+                findMethodUp(databaseUtilsClass, "recoverAbusiveLimit", Uri::class.java, Bundle::class.java)
+                    ?.invoke(null, uri, query)
             }
             if (targetSdkVersion < Build.VERSION_CODES.Q) {
-                val recoverAbusiveSelection = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSelection", Bundle::class.java)
-                recoverAbusiveSelection.isAccessible = true
-                recoverAbusiveSelection.invoke(null, query)
+                findMethodUp(databaseUtilsClass, "recoverAbusiveSelection", Bundle::class.java)
+                    ?.invoke(null, query)
             }
         } catch (t: Throwable) {
             dlog("Error in targetSdkVersion processing: $t")

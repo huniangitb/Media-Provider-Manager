@@ -20,8 +20,10 @@ import android.net.Uri
 import android.os.Bundle
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.util.L
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Optional
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 interface MediaProviderHooker {
@@ -31,6 +33,30 @@ interface MediaProviderHooker {
         @Volatile
         var queryBuilderMethodInstance: Method? = null
             private set
+
+        // ---- 反射结果缓存 ----------------------------------------------------
+        // findMethodUp / findFieldUp / isFuseThread 都跑在每次拦截的热路径上（一次查询/插入
+        // 会调用多次），而「沿继承链 getDeclaredMethod + 抛 NoSuchMethodException」是这里最贵
+        // 的操作。上游 ec87988 为此引入了 Reflection 缓存，这里用同样的思路做最小实现：
+        // key 是稳定的 (owner, name, 参数类型)，MediaProvider 进程存活期间不会失效。
+        private const val CACHE_LIMIT = 512
+
+        private data class MethodKey(val owner: Class<*>, val name: String, val types: List<Class<*>>)
+
+        private val methodCache = ConcurrentHashMap<MethodKey, Optional<Method>>()
+        private val methodsUpCache = ConcurrentHashMap<Pair<Class<*>, String>, List<Method>>()
+        private val fieldCache = ConcurrentHashMap<Pair<Class<*>, String>, Optional<Field>>()
+        private val classCache = ConcurrentHashMap<Pair<ClassLoader?, String>, Class<*>>()
+
+        /** 类查找缓存（FuseDaemon / DatabaseUtils 这类每个进程只加载一次） */
+        fun findClassCached(name: String, loader: ClassLoader?): Class<*> {
+            val key = loader to name
+            classCache[key]?.let { return it }
+            val loaded = Class.forName(name, false, loader)
+            if (classCache.size >= CACHE_LIMIT) classCache.clear()
+            classCache[key] = loaded
+            return loaded
+        }
     }
 
     fun dlog(message: String) = L.dlog(message)
@@ -39,7 +65,16 @@ interface MediaProviderHooker {
      * 向上递归查找方法（含父类），替代旧 XposedHelpers.callMethod 的查找行为。
      * 仅在当前类用 getDeclaredMethod 查找会漏掉父类方法，导致回归。
      */
-    fun findMethodUp(clazz: Class<*>, name: String, vararg paramTypes: Class<*>): java.lang.reflect.Method? {
+    fun findMethodUp(clazz: Class<*>, name: String, vararg paramTypes: Class<*>): Method? {
+        val key = MethodKey(clazz, name, paramTypes.toList())
+        methodCache[key]?.let { return it.orElse(null) }
+        val found = lookupMethodUp(clazz, name, paramTypes)
+        if (methodCache.size >= CACHE_LIMIT) methodCache.clear()
+        methodCache[key] = Optional.ofNullable(found)
+        return found
+    }
+
+    private fun lookupMethodUp(clazz: Class<*>, name: String, paramTypes: Array<out Class<*>>): Method? {
         var c: Class<*>? = clazz
         while (c != null && c != Any::class.java && c != Object::class.java) {
             try {
@@ -60,8 +95,10 @@ interface MediaProviderHooker {
     /**
      * 向上递归查找方法（按名匹配，含父类），用于 getQueryBuilder 这类多候选场景。
      */
-    fun findMethodsUp(clazz: Class<*>, name: String): List<java.lang.reflect.Method> {
-        val result = mutableListOf<java.lang.reflect.Method>()
+    fun findMethodsUp(clazz: Class<*>, name: String): List<Method> {
+        val key = clazz to name
+        methodsUpCache[key]?.let { return it }
+        val result = mutableListOf<Method>()
         var c: Class<*>? = clazz
         while (c != null && c != Any::class.java && c != Object::class.java) {
             c.declaredMethods.forEach { m ->
@@ -72,13 +109,24 @@ interface MediaProviderHooker {
             }
             c = c.superclass
         }
+        if (methodsUpCache.size >= CACHE_LIMIT) methodsUpCache.clear()
+        methodsUpCache[key] = result
         return result
     }
 
     /**
      * 向上递归查找字段（含父类），替代旧 XposedHelpers.getObjectField 的查找行为。
      */
-    fun findFieldUp(clazz: Class<*>, name: String): java.lang.reflect.Field? {
+    fun findFieldUp(clazz: Class<*>, name: String): Field? {
+        val key = clazz to name
+        fieldCache[key]?.let { return it.orElse(null) }
+        val found = lookupFieldUp(clazz, name)
+        if (fieldCache.size >= CACHE_LIMIT) fieldCache.clear()
+        fieldCache[key] = Optional.ofNullable(found)
+        return found
+    }
+
+    private fun lookupFieldUp(clazz: Class<*>, name: String): Field? {
         var c: Class<*>? = clazz
         while (c != null && c != Any::class.java && c != Object::class.java) {
             try {
@@ -200,30 +248,37 @@ interface MediaProviderHooker {
 
     val XposedInterface.Chain.isFuseThread: Boolean
         get() = try {
-            val fuseDaemonCls = Class.forName(
+            // 类查找与方法查找都走缓存：这是每次拦截都会走的热路径
+            val fuseDaemonCls = findClassCached(
                 "com.android.providers.media.fuse.FuseDaemon",
-                false, thisObject?.javaClass?.classLoader
+                thisObject?.javaClass?.classLoader,
             )
-            val nativeIsFuseThread = fuseDaemonCls.getDeclaredMethod("native_is_fuse_thread")
-            nativeIsFuseThread.isAccessible = true
-            nativeIsFuseThread.invoke(null) as Boolean
-        } catch (e: ClassNotFoundException) {
-            // Android 16+ may have changed FUSE architecture
-            // Try to detect via alternative method on MediaProvider itself
-            try {
-                val thisObj = thisObject ?: return false
-                val isFuseThread = findMethodUp(thisObj.javaClass, "isFuseThread")
-                    ?: return false
-                isFuseThread.invoke(thisObj) as Boolean
-            } catch (e2: Throwable) {
-                // If we cannot determine, default to false to avoid blocking legitimate queries
-                dlog("Cannot determine FUSE thread status, assuming NOT FUSE thread: $e2")
-                false
+            val nativeIsFuseThread = findMethodUp(fuseDaemonCls, "native_is_fuse_thread")
+            if (nativeIsFuseThread == null) {
+                fallbackIsFuseThread()
+            } else {
+                nativeIsFuseThread.invoke(null) as Boolean
             }
+        } catch (e: ClassNotFoundException) {
+            fallbackIsFuseThread()
         } catch (e: Throwable) {
             dlog("Unexpected error checking FUSE thread: $e")
             false  // Default to false to avoid blocking legitimate queries
         }
+
+    /**
+     * Android 16+ 可能改了 FUSE 架构（FuseDaemon 不再有 native_is_fuse_thread），
+     * 退回用 MediaProvider 自己的 isFuseThread() 判断。
+     */
+    private fun XposedInterface.Chain.fallbackIsFuseThread(): Boolean = try {
+        val thisObj = thisObject ?: return false
+        val isFuseThread = findMethodUp(thisObj.javaClass, "isFuseThread") ?: return false
+        isFuseThread.invoke(thisObj) as Boolean
+    } catch (e: Throwable) {
+        // If we cannot determine, default to false to avoid blocking legitimate queries
+        dlog("Cannot determine FUSE thread status, assuming NOT FUSE thread: $e")
+        false
+    }
 
     val XposedInterface.Chain.isSystemCallingPackage: Boolean
         get() {
@@ -244,7 +299,9 @@ interface MediaProviderHooker {
                     L.e("QueryHooker", "mCallingIdentity ThreadLocal.get() returned null")
                     ""
                 } else {
-                    val getPackageName = identity.javaClass.getMethod("getPackageName")
+                    // 走缓存的查找：每次查询/插入都会解析调用包名
+                    val getPackageName = findMethodUp(identity.javaClass, "getPackageName")
+                        ?: return ""
                     val pkg = getPackageName.invoke(identity) as String
                     dlog("callingPackage resolved: $pkg")
                     pkg
