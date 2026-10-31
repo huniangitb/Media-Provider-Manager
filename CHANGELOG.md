@@ -30,6 +30,21 @@
 - 显式保存：未保存改动提示、返回二次确认、保存中禁用输入。
 - 路径中的不可见 / 易混淆字符（NBSP、全角空格、零宽空格、RTL override、BOM、控制字符等）显示为 `[U+XXXX]`，保存仍使用原始字符串。
 
+### 配置升级兼容
+
+- 新增配置兼容层：解析前把历史 JSON 规整成当前 schema。
+  - 历史键名迁移：`hide_paths`→`filter_path`、`allow_rules`→`allow_paths`、`read_only_paths`/`ro_rules`→`read_only_path`、`media_types`→`permitted_media_types`、`name`→`template_name`、`operations`→`hook_operation`（新旧字段并存时以新字段为准）。
+  - 旧版本保存本地模板时会剥离 `global_inject`，反序列化会变成 `false`（模板从「传统全局」退化成「被动全局」）；现在缺省按 `true` 处理。缺失或空的 `hook_operation` 补成 `[query, insert]`。
+  - **单条模板解析/校验失败只跳过该条并记日志**，不再让整份配置失效（旧实现一条坏模板会让所有规则被当成非法 JSON 清空）。重名模板保留第一条。
+  - 校验在 JSON 层完成：Gson 会绕过 Kotlin 构造器，缺字段时非空属性为 null，解析后再校验会 NPE。
+  - 设置页「从剪贴板恢复」现在会先把配置规整成当前 schema 再落盘。
+- 数据库升级实测：v1 → v4、v3 → v4 均平滑迁移（旧记录按 16 条/轮有界导入为 legacy 摘要、旧表清空、`legacy_import_done=1`、Room identity hash 正常更新）。
+
+### 构建与质量
+
+- 修复 22 个既有 Android Lint error（`lintDebug` 此前一直是红的）：日志级别闸门改名去掉 `LogTagMismatch` 误报、Compose 里的资源读取提到组合期（`stringResource` / `LocalResources`）、Xposed 必需的 `attachInfo` 反射显式抑制并注明理由。
+- 单元测试增至 109 项（新增配置兼容 12 例）。
+
 ### 稳定性修复
 
 - `Templates` 解析期 `storagePathRegex` 初始化顺序导致的 NPE（会让所有模板被当作非法 JSON 清空）。
