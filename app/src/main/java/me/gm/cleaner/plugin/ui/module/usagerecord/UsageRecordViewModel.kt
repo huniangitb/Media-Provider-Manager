@@ -151,12 +151,18 @@ class UsageRecordViewModel(
             operations += OP_DELETE
         }
         val records = queryRecord(start, end, operations).mapNotNull { record ->
-            // Use cache to avoid repeated lookups
-            val pi = packageInfoCache.getOrPut(record.packageName) {
-                runCatching {
+            // 注意：不能直接用 getOrPut —— ConcurrentHashMap 不允许 null 值，
+            // 而这里解析不到的包名（已卸载应用、root/shell 之类的调用方）会返回 null，
+            // 那样 putIfAbsent(key, null) 会抛 NPE 把整个页面崩掉（真机验证时复现过）。
+            val cached = packageInfoCache[record.packageName]
+            val pi = cached ?: run {
+                val resolved = runCatching {
                     // Try local PackageManager first (faster than Binder)
                     packageManager.getPackageInfo(record.packageName, 0)
                 }.getOrNull() ?: binderViewModel.getPackageInfo(record.packageName)
+                // 只缓存成功结果；解析失败不写缓存（避免 null 值，也避免反复走 Binder 时踩坑）
+                if (resolved != null) packageInfoCache[record.packageName] = resolved
+                resolved
             }
             if (pi != null) {
                 record.packageInfo = pi
