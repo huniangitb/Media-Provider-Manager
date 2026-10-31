@@ -223,4 +223,10 @@
     <string name="record_sample_time">明细采样于 %1$s</string>
     <string name="record_details_truncated">明细限制为 16 项 / 8 KiB；长路径可能缩短，已禁用复制。</string>
     <string name="record_details_truncated_short">明细已截断</string>
+    <string name="saving">保存中…</string>
+    <string name="unsaved_changes">有未保存的改动</string>
+    <string name="discard">放弃修改</string>
+    <string name="template_missing">该模板已被删除，请返回模板列表重新创建。</string>
+    <string name="path_invisible_warning">路径含不可见字符，实际为：%1$s</string>
+    <string name="path_picker_failed">无法解析该文件夹，请选择本地存储中的目录后重试。</string>
 </resources>

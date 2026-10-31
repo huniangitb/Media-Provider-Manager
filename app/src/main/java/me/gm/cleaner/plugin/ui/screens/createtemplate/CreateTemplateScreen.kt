@@ -16,9 +16,11 @@
 
 package me.gm.cleaner.plugin.ui.screens.createtemplate
 
+import android.provider.MediaStore.Files.FileColumns
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import android.provider.MediaStore.Files.FileColumns
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -49,22 +51,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import android.widget.Toast
+import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.gm.cleaner.plugin.R
+import me.gm.cleaner.plugin.model.FilterPathDisplay
 import me.gm.cleaner.plugin.model.SpIdentifiers.TEMPLATE_PREFERENCES
 import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.model.TemplateDraft
+import me.gm.cleaner.plugin.model.TemplateEditor
 import me.gm.cleaner.plugin.model.Templates
 import me.gm.cleaner.plugin.ui.components.PreferenceGroup
 import me.gm.cleaner.plugin.ui.components.SecondaryTopBar
@@ -72,20 +79,18 @@ import me.gm.cleaner.plugin.ui.components.SectionHeader
 import me.gm.cleaner.plugin.ui.module.BinderViewModel
 import me.gm.cleaner.plugin.ui.screens.templating.hookOperationLabel
 import me.gm.cleaner.plugin.ui.screens.templating.mediaTypeLabel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private const val MEDIA_TYPE_PLAYLIST = 4
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateTemplateScreen(
-    templateName: String?,
-    hookOperation: List<String>?,
-    packageNames: List<String>?,
-    permittedMediaTypes: List<String>?,
-    filterPaths: List<String>?,
+    originalTemplateName: String? = null,
+    templateName: String? = null,
+    hookOperation: List<String>? = null,
+    packageNames: List<String>? = null,
+    permittedMediaTypes: List<String>? = null,
+    filterPaths: List<String>? = null,
     redirectRules: String? = null,
     readOnlyPaths: List<String>? = null,
     allowPaths: List<String>? = null,
@@ -96,37 +101,34 @@ fun CreateTemplateScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val isEditing = templateName != null
 
-    // Form state
-    var name by remember { mutableStateOf(templateName ?: "") }
-    var selectedOperations by remember {
-        mutableStateOf(hookOperation?.toSet() ?: setOf("query", "insert"))
+    // 初始草稿：既作为编辑起点，也作为「是否有未保存改动」的基准
+    val initialDraft = remember(
+        originalTemplateName, templateName, hookOperation, packageNames,
+        permittedMediaTypes, filterPaths, redirectRules, readOnlyPaths, allowPaths, enableSandbox,
+    ) {
+        TemplateDraft(
+            templateName = templateName.orEmpty(),
+            hookOperation = hookOperation?.toSet() ?: TemplateDraft.DEFAULT_OPERATIONS,
+            permittedMediaTypes = permittedMediaTypes?.mapNotNull { it.toIntOrNull() }?.toSet().orEmpty(),
+            filterPaths = filterPaths?.distinct().orEmpty(),
+            readOnlyPaths = readOnlyPaths?.distinct().orEmpty(),
+            allowPaths = allowPaths?.distinct().orEmpty(),
+            enableSandbox = enableSandbox,
+            redirectRules = parseRedirectRules(redirectRules),
+        )
     }
-    var selectedMediaTypes by remember {
-        mutableStateOf(permittedMediaTypes?.mapNotNull { it.toIntOrNull() }?.toSet() ?: emptySet<Int>())
-    }
-    var selectedFilterPaths by remember { mutableStateOf(filterPaths?.distinct().orEmpty()) }
-    var selectedReadOnlyPaths by remember { mutableStateOf(readOnlyPaths?.distinct().orEmpty()) }
-    var selectedAllowPaths by remember { mutableStateOf(allowPaths?.distinct().orEmpty()) }
-    var sandboxEnabled by remember { mutableStateOf(enableSandbox) }
-    // Preserve original applyToApp when editing
-    val originalPackageNames = packageNames
-
-    // Redirect rules state (editable via dialog) — keyed on redirectRules,
-    // rebuilt from scratch when navigating to a different template.
-    val editableRedirectRules = remember(redirectRules) {
-        mutableStateListOf<Template.RedirectRule>().apply {
-            if (!redirectRules.isNullOrBlank()) {
-                try {
-                    addAll(Template.GSON.fromJson(redirectRules, Array<Template.RedirectRule>::class.java))
-                } catch (_: Exception) {}
-            }
-        }
-    }
+    var draft by remember(initialDraft) { mutableStateOf(initialDraft) }
+    var isSaving by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    var errorResource by remember { mutableStateOf<Int?>(null) }
     var showRedirectDialog by remember { mutableStateOf(false) }
     var dialogSource by remember { mutableStateOf("") }
     var dialogTarget by remember { mutableStateOf("") }
+
+    val isEditing = TemplateEditor.isEditing(originalTemplateName)
+    val hasChanges = TemplateEditor.hasChanges(initialDraft, draft)
+    val pickerFailureMessage = stringResource(R.string.path_picker_failed)
 
     val hookOperations = listOf("query", "insert")
     val mediaTypes = listOf(
@@ -138,82 +140,96 @@ fun CreateTemplateScreen(
         FileColumns.MEDIA_TYPE_DOCUMENT,
         FileColumns.MEDIA_TYPE_NONE,
     )
+
+    // 选择器返回的路径原样保存；解析失败时给一次明确提示，而不是静默什么都不发生
     val openDocumentTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
-        val target = uri?.let { treeUriToFile(it, context) }
-        val path = target?.path ?: return@rememberLauncherForActivityResult
-        selectedFilterPaths = (selectedFilterPaths + path).distinct().sorted()
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = runCatching { treeUriToFile(uri, context)?.path }.getOrNull()
+        if (path == null) {
+            Toast.makeText(context, pickerFailureMessage, Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        draft = draft.copy(filterPaths = (draft.filterPaths + path).distinct().sorted())
     }
     val openReadOnlyTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
-        val target = uri?.let { treeUriToFile(it, context) }
-        val path = target?.path ?: return@rememberLauncherForActivityResult
-        selectedReadOnlyPaths = (selectedReadOnlyPaths + path).distinct().sorted()
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = runCatching { treeUriToFile(uri, context)?.path }.getOrNull()
+        if (path == null) {
+            Toast.makeText(context, pickerFailureMessage, Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        draft = draft.copy(readOnlyPaths = (draft.readOnlyPaths + path).distinct().sorted())
     }
     val openAllowTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
-        val target = uri?.let { treeUriToFile(it, context) }
-        val path = target?.path ?: return@rememberLauncherForActivityResult
-        selectedAllowPaths = (selectedAllowPaths + path).distinct().sorted()
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = runCatching { treeUriToFile(uri, context)?.path }.getOrNull()
+        if (path == null) {
+            Toast.makeText(context, pickerFailureMessage, Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        draft = draft.copy(allowPaths = (draft.allowPaths + path).distinct().sorted())
     }
 
-    // Save function, returns true if saved successfully
-    suspend fun saveTemplate(): Boolean {
-        if (name.isBlank() || selectedOperations.isEmpty()) {
+    /** 显式保存：校验 -> 合并（TemplateEditor）-> 写回 Sp，失败给出可见的错误文案。 */
+    fun saveTemplate() {
+        if (isSaving) return
+        if (!TemplateEditor.canSave(draft)) {
+            errorResource = R.string.template_save_validation
             Toast.makeText(context, R.string.template_save_validation, Toast.LENGTH_SHORT).show()
-            return false
+            return
         }
-        // 模板必须绑定应用才会生效（见 Templates.appliesTo 的 fail-closed 语义）
-        if (originalPackageNames.isNullOrEmpty()) {
+        // 保留既有能力：模板未绑定应用时规则不会生效，保存前给出明确警告（仍允许保存）
+        if (packageNames.isNullOrEmpty()) {
             Toast.makeText(context, R.string.template_no_app_warning, Toast.LENGTH_LONG).show()
         }
-
-        // 跨进程读取放到 IO 线程，避免阻塞主线程
-        val existingJson = withContext(Dispatchers.IO) { binderViewModel.readTemplateSp() }
-        if (existingJson == null) {
-            Toast.makeText(context, R.string.save_template_failed, Toast.LENGTH_SHORT).show()
-            return false
-        }
-        val existingTemplates = Templates(existingJson).values
-        val nameConflict = existingTemplates.any {
-            it.templateName == name && it.templateName != templateName
-        }
-        if (nameConflict) {
-            Toast.makeText(context, R.string.template_name_exists, Toast.LENGTH_SHORT).show()
-            return false
-        }
-
-        val template = Template(
-            templateName = name,
-            hookOperation = selectedOperations.toList(),
-            applyToApp = originalPackageNames,
-            permittedMediaTypes = selectedMediaTypes.toList().ifEmpty { null },
-            filterPath = selectedFilterPaths.ifEmpty { null },
-            readOnlyPaths = selectedReadOnlyPaths.ifEmpty { null },
-            allowPaths = selectedAllowPaths.ifEmpty { null },
-            enableSandbox = sandboxEnabled,
-            redirectRules = editableRedirectRules.toList().ifEmpty { null },
-        )
-
-        val jsonRaw = Template.GSON.toJson(
-            existingTemplates.filterNot { it.templateName == templateName } + template
-        )
-        // 本地模板不写入 global_inject 字段（仅远程模板使用）
-        // 使用 Template.GSON 序列化，确保 disableHtmlEscaping 生效，避免路径出现 \/
-        val json = try {
-            val arr = com.google.gson.JsonParser.parseString(jsonRaw).asJsonArray
-            for (i in 0 until arr.size()) {
-                arr.get(i).asJsonObject.remove("global_inject")
+        errorResource = null
+        isSaving = true
+        val draftToSave = draft
+        scope.launch {
+            try {
+                val json = withContext(Dispatchers.IO) {
+                    val existingJson = binderViewModel.readTemplateSp()
+                        ?: throw IllegalStateException("Template storage is unavailable")
+                    val merged = TemplateEditor.save(
+                        existing = Templates(existingJson).values,
+                        originalName = originalTemplateName,
+                        draft = draftToSave,
+                        applyToApp = packageNames,
+                    )
+                    serializeLocalTemplates(merged)
+                }
+                withContext(Dispatchers.IO) { binderViewModel.writeSp(TEMPLATE_PREFERENCES, json) }
+                Toast.makeText(context, R.string.template_saved, Toast.LENGTH_SHORT).show()
+                onSave()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: TemplateEditor.NameConflict) {
+                errorResource = R.string.template_name_exists
+            } catch (_: TemplateEditor.MissingTemplate) {
+                errorResource = R.string.template_missing
+            } catch (_: Exception) {
+                errorResource = R.string.save_template_failed
+            } finally {
+                isSaving = false
             }
-            Template.GSON.toJson(arr)
-        } catch (_: Exception) { jsonRaw }
-        withContext(Dispatchers.IO) { binderViewModel.writeSp(TEMPLATE_PREFERENCES, json) }
-        Toast.makeText(context, R.string.template_saved, Toast.LENGTH_SHORT).show()
-        return true
+        }
     }
+
+    // 返回前先确认：有未保存改动时弹确认框（系统返回键与顶栏返回键走同一条路径）
+    val requestBack: () -> Unit = {
+        when {
+            isSaving -> Unit
+            hasChanges -> showDiscardDialog = true
+            else -> onNavigateBack()
+        }
+    }
+    BackHandler { requestBack() }
 
     Scaffold(
         topBar = {
@@ -223,12 +239,21 @@ fun CreateTemplateScreen(
                 } else {
                     stringResource(R.string.create_template_title)
                 },
-                onNavigateBack = {
-                    onNavigateBack()
-                },
+                onNavigateBack = requestBack,
                 actions = {
-                    TextButton(onClick = { scope.launch { if (saveTemplate()) onSave() } }) {
-                        Text(stringResource(R.string.template_save_button))
+                    if (hasChanges) {
+                        Text(
+                            text = stringResource(R.string.unsaved_changes),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    TextButton(onClick = { saveTemplate() }, enabled = !isSaving) {
+                        Text(
+                            stringResource(
+                                if (isSaving) R.string.saving else R.string.template_save_button
+                            )
+                        )
                     }
                 },
             )
@@ -241,12 +266,21 @@ fun CreateTemplateScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            errorResource?.let {
+                Text(
+                    text = stringResource(it),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionHeader(title = stringResource(R.string.template_name_title))
                 PreferenceGroup(contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
                     OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
+                        enabled = !isSaving,
+                        value = draft.templateName,
+                        onValueChange = { draft = draft.copy(templateName = it) },
                         label = { Text(stringResource(R.string.template_name_title)) },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
@@ -259,14 +293,17 @@ fun CreateTemplateScreen(
                 PreferenceGroup {
                     hookOperations.forEachIndexed { index, operation ->
                         TemplateToggleRow(
-                            checked = operation in selectedOperations,
+                            enabled = !isSaving,
+                            checked = operation in draft.hookOperation,
                             label = hookOperationLabel(context, operation),
                             onClick = {
-                                selectedOperations = if (operation in selectedOperations) {
-                                    selectedOperations - operation
-                                } else {
-                                    selectedOperations + operation
-                                }
+                                draft = draft.copy(
+                                    hookOperation = if (operation in draft.hookOperation) {
+                                        draft.hookOperation - operation
+                                    } else {
+                                        draft.hookOperation + operation
+                                    },
+                                )
                             },
                         )
                         if (index != hookOperations.lastIndex) {
@@ -281,19 +318,21 @@ fun CreateTemplateScreen(
                 PreferenceGroup {
                     PathPickerRow(
                         title = stringResource(R.string.add_path),
+                        enabled = !isSaving,
                         onClick = { openDocumentTreeLauncher.launch(null) },
                     )
-                    if (selectedFilterPaths.isNotEmpty()) {
+                    if (draft.filterPaths.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
-                    selectedFilterPaths.forEachIndexed { index, path ->
+                    draft.filterPaths.forEachIndexed { index, path ->
                         FilterPathRow(
+                            enabled = !isSaving,
                             path = path,
                             onRemove = {
-                                selectedFilterPaths = selectedFilterPaths.filterNot { it == path }
+                                draft = draft.copy(filterPaths = draft.filterPaths.filterNot { it == path })
                             },
                         )
-                        if (index != selectedFilterPaths.lastIndex) {
+                        if (index != draft.filterPaths.lastIndex) {
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         }
                     }
@@ -314,7 +353,7 @@ fun CreateTemplateScreen(
                             imageVector = Icons.Default.Shield,
                             contentDescription = null,
                             modifier = Modifier.size(20.dp),
-                            tint = if (sandboxEnabled) MaterialTheme.colorScheme.tertiary
+                            tint = if (draft.enableSandbox) MaterialTheme.colorScheme.tertiary
                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.width(12.dp))
@@ -330,11 +369,12 @@ fun CreateTemplateScreen(
                             )
                         }
                         Switch(
-                            checked = sandboxEnabled,
-                            onCheckedChange = { sandboxEnabled = it },
+                            enabled = !isSaving,
+                            checked = draft.enableSandbox,
+                            onCheckedChange = { draft = draft.copy(enableSandbox = it) },
                         )
                     }
-                    if (!sandboxEnabled) {
+                    if (!draft.enableSandbox) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         Text(
                             text = stringResource(R.string.permitted_media_types_title),
@@ -344,14 +384,18 @@ fun CreateTemplateScreen(
                         )
                         mediaTypes.forEachIndexed { index, value ->
                             TemplateToggleRow(
-                                checked = value in selectedMediaTypes,
+                                enabled = !isSaving,
+                                checked = value in draft.permittedMediaTypes,
                                 label = mediaTypeLabel(context, value),
                                 onClick = {
-                                    selectedMediaTypes = if (value in selectedMediaTypes) {
-                                        selectedMediaTypes - value
-                                    } else {
-                                        selectedMediaTypes + value
-                                    }
+                                    draft = draft.copy(
+                                        permittedMediaTypes =
+                                            if (value in draft.permittedMediaTypes) {
+                                                draft.permittedMediaTypes - value
+                                            } else {
+                                                draft.permittedMediaTypes + value
+                                            },
+                                    )
                                 },
                             )
                             if (index != mediaTypes.lastIndex) {
@@ -368,19 +412,21 @@ fun CreateTemplateScreen(
                 PreferenceGroup {
                     PathPickerRow(
                         title = stringResource(R.string.add_path),
+                        enabled = !isSaving,
                         onClick = { openReadOnlyTreeLauncher.launch(null) },
                     )
-                    if (selectedReadOnlyPaths.isNotEmpty()) {
+                    if (draft.readOnlyPaths.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
-                    selectedReadOnlyPaths.forEachIndexed { index, path ->
+                    draft.readOnlyPaths.forEachIndexed { index, path ->
                         FilterPathRow(
+                            enabled = !isSaving,
                             path = path,
                             onRemove = {
-                                selectedReadOnlyPaths = selectedReadOnlyPaths.filterNot { it == path }
+                                draft = draft.copy(readOnlyPaths = draft.readOnlyPaths.filterNot { it == path })
                             },
                         )
-                        if (index != selectedReadOnlyPaths.lastIndex) {
+                        if (index != draft.readOnlyPaths.lastIndex) {
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         }
                     }
@@ -399,19 +445,21 @@ fun CreateTemplateScreen(
                 PreferenceGroup {
                     PathPickerRow(
                         title = stringResource(R.string.add_path),
+                        enabled = !isSaving,
                         onClick = { openAllowTreeLauncher.launch(null) },
                     )
-                    if (selectedAllowPaths.isNotEmpty()) {
+                    if (draft.allowPaths.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
-                    selectedAllowPaths.forEachIndexed { index, path ->
+                    draft.allowPaths.forEachIndexed { index, path ->
                         FilterPathRow(
+                            enabled = !isSaving,
                             path = path,
                             onRemove = {
-                                selectedAllowPaths = selectedAllowPaths.filterNot { it == path }
+                                draft = draft.copy(allowPaths = draft.allowPaths.filterNot { it == path })
                             },
                         )
-                        if (index != selectedAllowPaths.lastIndex) {
+                        if (index != draft.allowPaths.lastIndex) {
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         }
                     }
@@ -424,16 +472,17 @@ fun CreateTemplateScreen(
                 PreferenceGroup {
                     PathPickerRow(
                         title = stringResource(R.string.add_redirect_rule),
+                        enabled = !isSaving,
                         onClick = {
                             dialogSource = ""
                             dialogTarget = ""
                             showRedirectDialog = true
                         },
                     )
-                    if (editableRedirectRules.isNotEmpty()) {
+                    if (draft.redirectRules.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     }
-                    editableRedirectRules.forEachIndexed { index, rule ->
+                    draft.redirectRules.forEachIndexed { index, rule ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -447,6 +496,9 @@ fun CreateTemplateScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                // 规则里的路径同样要揭示不可见字符，否则「看着一样」的规则会落到别处
+                                PathCharacterWarning(rule.source)
+                                PathCharacterWarning(rule.target)
                                 Text(
                                     text = "↳ ${Template.resolveDisplayPath(rule.source)}",
                                     style = MaterialTheme.typography.bodySmall,
@@ -462,9 +514,14 @@ fun CreateTemplateScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            IconButton(onClick = {
-                                editableRedirectRules.removeAt(index)
-                            }) {
+                            IconButton(
+                                enabled = !isSaving,
+                                onClick = {
+                                    draft = draft.copy(
+                                        redirectRules = draft.redirectRules.filterIndexed { i, _ -> i != index },
+                                    )
+                                },
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Delete,
                                     contentDescription = stringResource(R.string.delete),
@@ -472,7 +529,7 @@ fun CreateTemplateScreen(
                                 )
                             }
                         }
-                        if (index != editableRedirectRules.lastIndex) {
+                        if (index != draft.redirectRules.lastIndex) {
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         }
                     }
@@ -503,6 +560,7 @@ fun CreateTemplateScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.outline,
                                 )
+                                PathCharacterWarning(dialogSource)
                             }
                             if (dialogSourceIsRoot) {
                                 Text(
@@ -524,14 +582,18 @@ fun CreateTemplateScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.outline,
                                 )
+                                PathCharacterWarning(dialogTarget)
                             }
                         }
                     },
                     confirmButton = {
                         TextButton(onClick = {
                             if (dialogSource.isNotBlank() && dialogTarget.isNotBlank() && !dialogSourceIsRoot) {
-                                editableRedirectRules.add(
-                                    Template.RedirectRule(source = dialogSource, target = dialogTarget)
+                                draft = draft.copy(
+                                    redirectRules = draft.redirectRules + Template.RedirectRule(
+                                        source = dialogSource,
+                                        target = dialogTarget,
+                                    ),
                                 )
                                 showRedirectDialog = false
                             }
@@ -548,24 +610,68 @@ fun CreateTemplateScreen(
             }
         }
     }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text(stringResource(R.string.unsaved_changes)) },
+            text = { Text(stringResource(R.string.quit_without_save)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onNavigateBack()
+                }) {
+                    Text(stringResource(R.string.discard))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+}
+
+/** 本地模板不写入 global_inject 字段（仅远程模板使用）；保留 disableHtmlEscaping 的序列化。 */
+private fun serializeLocalTemplates(templates: List<Template>): String {
+    val jsonRaw = Template.GSON.toJson(templates)
+    return try {
+        val array = JsonParser.parseString(jsonRaw).asJsonArray
+        for (index in 0 until array.size()) {
+            array.get(index).asJsonObject.remove("global_inject")
+        }
+        Template.GSON.toJson(array)
+    } catch (_: Exception) {
+        jsonRaw
+    }
+}
+
+private fun parseRedirectRules(json: String?): List<Template.RedirectRule> {
+    if (json.isNullOrBlank()) return emptyList()
+    return runCatching {
+        Template.GSON.fromJson(json, Array<Template.RedirectRule>::class.java)?.toList()
+    }.getOrNull().orEmpty()
 }
 
 @Composable
 private fun PathPickerRow(
     title: String,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = Icons.Default.Folder,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
+            tint = if (enabled) MaterialTheme.colorScheme.primary
+                   else MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
             text = title,
@@ -577,6 +683,7 @@ private fun PathPickerRow(
 
 @Composable
 private fun FilterPathRow(
+    enabled: Boolean,
     path: String,
     onRemove: () -> Unit,
 ) {
@@ -591,8 +698,10 @@ private fun FilterPathRow(
                 text = path,
                 style = MaterialTheme.typography.bodyMedium,
             )
+            // 只读展示：保存的仍然是原始 path，这里只是把不可见字符标出来
+            PathCharacterWarning(path)
         }
-        IconButton(onClick = onRemove) {
+        IconButton(onClick = onRemove, enabled = enabled) {
             Icon(
                 imageVector = Icons.Default.Delete,
                 contentDescription = stringResource(R.string.delete),
@@ -604,6 +713,7 @@ private fun FilterPathRow(
 
 @Composable
 private fun TemplateToggleRow(
+    enabled: Boolean,
     checked: Boolean,
     label: String,
     onClick: () -> Unit,
@@ -612,11 +722,12 @@ private fun TemplateToggleRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(
+            enabled = enabled,
             checked = checked,
             onCheckedChange = null,
         )
@@ -624,6 +735,23 @@ private fun TemplateToggleRow(
             text = label,
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier.padding(start = 8.dp),
+        )
+    }
+}
+
+/**
+ * 路径里含不可见 / 易混淆字符时的红字提示。
+ *
+ * 展示用 [FilterPathDisplay.revealed]，规则与保存用的原始字符串都不变。
+ */
+@Composable
+private fun PathCharacterWarning(path: String) {
+    val revealed = remember(path) { FilterPathDisplay.revealed(path) }
+    if (revealed != path) {
+        Text(
+            text = stringResource(R.string.path_invisible_warning, revealed),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
         )
     }
 }

@@ -23,6 +23,8 @@ sealed interface AppRoute {
 
     @Serializable
     data class CreateTemplate(
+        /** 正在编辑的模板名；为空表示新建。用于区分「改名」和「新建」以及未保存提示。 */
+        val originalTemplateName: String? = null,
         val templateName: String? = null,
         val hookOperation: List<String>? = null,
         val packageNames: List<String>? = null,

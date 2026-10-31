@@ -2,6 +2,7 @@ package me.gm.cleaner.plugin.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,7 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +66,9 @@ fun TopLevelTopBar(
     )
 }
 
+/** 顶栏返回键的点击节流窗口（毫秒）。 */
+private const val BACK_CLICK_THROTTLE_MS = 300L
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SecondaryTopBar(
@@ -73,8 +77,10 @@ fun SecondaryTopBar(
     modifier: Modifier = Modifier,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    // Debounce to prevent multiple rapid clicks causing navigation issues
-    var isNavigating by remember { mutableStateOf(false) }
+    // 300ms 节流，避免连点返回触发多次导航。
+    // 不能用「一次点击后永久置位」的标志：页面在返回前弹确认框（例如模板编辑器的
+    // 未保存确认）时导航会被取消，标志一旦置位返回键就再也不响应了。
+    var lastBackClick by remember { mutableLongStateOf(0L) }
 
     TopAppBar(
         title = { Text(title) },
@@ -82,8 +88,9 @@ fun SecondaryTopBar(
         navigationIcon = {
             IconButton(
                 onClick = {
-                    if (!isNavigating) {
-                        isNavigating = true
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastBackClick >= BACK_CLICK_THROTTLE_MS) {
+                        lastBackClick = now
                         onNavigateBack()
                     }
                 }

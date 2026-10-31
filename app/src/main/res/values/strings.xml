@@ -255,4 +255,10 @@
     <string name="record_sample_time">Sample taken at %1$s</string>
     <string name="record_details_truncated">Details limited to 16 items / 8 KiB; long paths may be shortened and cannot be copied.</string>
     <string name="record_details_truncated_short">details truncated</string>
+    <string name="saving">Saving…</string>
+    <string name="unsaved_changes">Unsaved changes</string>
+    <string name="discard">Discard</string>
+    <string name="template_missing">This template was deleted. Return to the template list and create it again.</string>
+    <string name="path_invisible_warning">Check invisible characters: %1$s</string>
+    <string name="path_picker_failed">Cannot resolve this folder. Choose a folder on local storage and try again.</string>
 </resources>
