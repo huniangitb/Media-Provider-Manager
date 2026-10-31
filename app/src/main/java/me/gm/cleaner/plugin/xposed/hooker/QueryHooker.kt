@@ -29,10 +29,10 @@ import android.util.ArraySet
 import androidx.core.os.bundleOf
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.BuildConfig
-import me.gm.cleaner.plugin.R
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_QUERY
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper
@@ -99,7 +99,8 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         // 规则快照：一次查询内模板保持一致；取用按调用应用作用域（应用专属 → 传统全局 → 被动全局）
         val templates = service.ruleSp.templates
         val scopedTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
-        val shouldRecord = isUsageRecordEnabled()
+        // 记录开关跟随记录写者：写者未就绪/不可写/被关掉时，查询不再为记录付出任何代价
+        val shouldRecord = service.recordingEnabled
         // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
         // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
         val hasRedirect = templates
@@ -220,9 +221,15 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
     /**
      * 用量记录。
      *
-     * 过滤下推到 SQL 之后，主游标里只剩「放行」的行，被拦截的行看不到；
-     * 所以要在下推的情况下用**未过滤**的查询另取一份样本（最多 [MAX_SIZE] 行，代价有界），
-     * 再用 [QueryFilter.rejectsSample]（与 SQL 条件同源）反推 shouldIntercept。
+     * 有界化（移植上游 5c59a53 的核心）：
+     * - 每个「包 + 媒体集合 + 过滤状态 + 分钟窗口」只采一次明细样本（ticket.capture），
+     *   其余命中只累加事件计数，不再每次都跑一遍辅助查询；
+     * - 样本最多 [RecordPolicy.MAX_DETAILS] 条，路径/MIME 长度由 RecordPolicy 统一截断；
+     * - 过滤下推到 SQL 之后，主游标里只剩「放行」的行，被拦截的行看不到；所以下推时
+     *   用**未过滤**的查询另取一份样本（最多 MAX_DETAILS+1 行，代价有界），再用
+     *   [QueryFilter.rejectsSample]（与 SQL 条件同源）反推 shouldIntercept。
+     *
+     * 记录永远不改变媒体操作的结果：这里任何异常都只影响诊断数据。
      */
     private fun recordQueryUsage(
         chain: XposedInterface.Chain,
@@ -236,40 +243,57 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         cursor: Cursor,
         signal: CancellationSignal?,
     ) {
-        val rows = if (filterApplied) {
-            querySampleRows(thisObj, helper, table, uri, unfilteredQuery, signal) ?: return
-        } else {
-            readRowsFromCursor(cursor)
-        }
-        if (rows.isEmpty()) return
+        val callingPkg = chain.callingPackage
+        val ticket = service.queryRecordTicket(callingPkg, table, filterApplied) ?: return
+        // 只有本轮采样的第一条需要付出辅助查询的代价；其余命中只累加计数。
+        val sample = if (ticket.capture) try {
+            if (filterApplied) {
+                querySampleRows(thisObj, helper, table, uri, unfilteredQuery, signal)
+            } else {
+                readRowsFromCursor(cursor, MAX_SAMPLE_ROWS)
+            }
+        } catch (t: Throwable) {
+            L.e("QueryHooker", "Could not collect diagnostic sample", t)
+            null
+        } else null
+        val rows = sample.orEmpty().take(RecordPolicy.MAX_DETAILS)
         service.insertRecordAsync(
             MediaProviderRecord(
-                0,
-                System.currentTimeMillis(),
-                chain.callingPackage,
-                table,
-                OP_QUERY,
-                rows.map { it.data },
-                rows.map { it.mimeType },
-                rows.map { row ->
+                id = 0,
+                timeMillis = ticket.time,
+                packageName = callingPkg,
+                match = table,
+                operation = OP_QUERY,
+                data = rows.map { it.data },
+                mimeType = rows.map { it.mimeType },
+                intercepted = rows.map { row ->
                     filterApplied && QueryFilter.rejectsSample(
                         scopedTemplates, table, row.data, row.mimeType, row.mediaType,
                     )
                 },
-            )
+                sampleKind = if (sample != null) RecordPolicy.SAMPLE_DETAILS else RecordPolicy.SAMPLE_NONE,
+                // 下推路径按采样行数判断；直接读游标时按结果集行数判断
+                detailsTruncated = if (filterApplied) {
+                    sample.orEmpty().size > RecordPolicy.MAX_DETAILS
+                } else {
+                    cursor.count > RecordPolicy.MAX_DETAILS
+                },
+                filterApplied = filterApplied,
+            ),
+            ticket,
         )
     }
 
     /** 未下推过滤（例如只有重定向规则）时，直接从结果游标取记录样本，读完把游标位置还原。 */
-    private fun readRowsFromCursor(cursor: Cursor): List<SampleRow> {
+    private fun readRowsFromCursor(cursor: Cursor, maxRows: Int): List<SampleRow> {
         val dataColumn = cursor.getColumnIndex(FileColumns.DATA)
         val mimeTypeColumn = cursor.getColumnIndex(FileColumns.MIME_TYPE)
         val mediaTypeColumn = cursor.getColumnIndex(FileColumns.MEDIA_TYPE)
-        val rows = ArrayList<SampleRow>(minOf(cursor.count, MAX_SIZE))
+        val rows = ArrayList<SampleRow>(minOf(cursor.count, maxRows))
         val startPosition = cursor.position
         try {
             cursor.moveToPosition(-1)
-            while (rows.size < MAX_SIZE && cursor.moveToNext()) {
+            while (rows.size < maxRows && cursor.moveToNext()) {
                 rows += SampleRow(
                     data = if (dataColumn >= 0) cursor.getString(dataColumn).orEmpty() else "",
                     mimeType = if (mimeTypeColumn >= 0) cursor.getString(mimeTypeColumn).orEmpty() else "",
@@ -295,14 +319,16 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         unfilteredQuery: Bundle,
         signal: CancellationSignal?,
     ): List<SampleRow>? {
-        val requestedLimit = unfilteredQuery
-            .getString(ContentResolver.QUERY_ARG_SQL_LIMIT)
-            ?.toIntOrNull()
-        val limit = minOf(requestedLimit?.takeIf { it > 0 } ?: MAX_SIZE, MAX_SIZE)
+        val requestedLimit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            unfilteredQuery.getString(ContentResolver.QUERY_ARG_SQL_LIMIT)
+        } else {
+            uri.getQueryParameter("limit")
+        }
+        // 保留调用方的偏移，只把行数压到采样上限：诊断查询不能放大调用方请求的代价
+        val limit = RecordPolicy.capSqlLimit(requestedLimit, MAX_SAMPLE_ROWS) ?: return null
         val sampleQuery = Bundle(unfilteredQuery)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // 从结果集开头采样，丢掉调用方的分页参数
-            sampleQuery.putString(ContentResolver.QUERY_ARG_SQL_LIMIT, limit.toString())
+            sampleQuery.putString(ContentResolver.QUERY_ARG_SQL_LIMIT, limit)
             sampleQuery.remove(ContentResolver.QUERY_ARG_LIMIT)
             sampleQuery.remove(ContentResolver.QUERY_ARG_OFFSET)
         }
@@ -315,9 +341,9 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             if (QueryFilter.needsMediaTypeColumn(table)) add(FileColumns.MEDIA_TYPE)
         }.toTypedArray()
         val cursor = executeQuery(
-            qb, helper, table, uri, sampleQuery, projection, signal, limit.toString(),
+            qb, helper, table, uri, sampleQuery, projection, signal, limit,
         ) ?: return null
-        return cursor.use { readRowsFromCursor(it) }
+        return cursor.use { readRowsFromCursor(it, MAX_SAMPLE_ROWS) }
     }
 
     /** 执行 QueryBuilder.query；R 走 Bundle 重载，Q 走 9 参数重载。失败返回 null。 */
@@ -454,11 +480,6 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         }
     }
 
-    private fun isUsageRecordEnabled(): Boolean =
-        service.rootSp.getBoolean(
-            service.resources.getString(R.string.usage_record_key), true
-        )
-
     private fun isClientQuery(callingPackage: String, uri: Uri): Boolean {
         val pkgMatch = callingPackage == BuildConfig.APPLICATION_ID
         val uriMatch = uri == MediaStore.Images.Media.INTERNAL_CONTENT_URI
@@ -484,7 +505,11 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         val start = queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SELECTION)!!.toLong()
         val end = queryArgs.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER)!!.toLong()
         val packageNames = queryArgs.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)
-        return service.dao.loadForTimeMillis(start, end, table.map { it.toInt() }.toIntArray())
+        val operations = table.map { it.toInt() }.toIntArray()
+        // 三个操作类型都被隐藏时不要生成 "IN ()" 这种非法 SQL
+        if (operations.isEmpty()) return MatrixCursor(arrayOf("id"))
+        // 记录写者还没就绪时不要在这里打开/迁移数据库（会占用 MediaProvider 的 Binder 线程）
+        return service.loadRecords(start, end, operations)
     }
 
     private data class SampleRow(
@@ -497,7 +522,8 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         private const val INCLUDED_DEFAULT_DIRECTORIES = "android:included-default-directories"
         private const val TYPE_QUERY = 0
 
-        private const val MAX_SIZE = 1000
+        /** 采样多取一行，用来判断「还有更多行被截断」。 */
+        private const val MAX_SAMPLE_ROWS = RecordPolicy.MAX_DETAILS + 1
     }
 
 }

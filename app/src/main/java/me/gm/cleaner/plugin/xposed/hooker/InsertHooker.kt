@@ -26,7 +26,6 @@ import android.os.FileUtils
 import android.provider.MediaStore
 import android.text.TextUtils
 import io.github.libxposed.api.XposedInterface
-import me.gm.cleaner.plugin.R
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_INSERT
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.xposed.ManagerService
@@ -137,22 +136,24 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         }
 
         /** RECORD - use async insert */
-        if (service.rootSp.getBoolean(
-                service.resources.getString(R.string.usage_record_key), true
-            )
-        ) {
-            service.insertRecordAsync(
-                MediaProviderRecord(
-                    0,
-                    System.currentTimeMillis(),
-                    callingPkg,
-                    match,
-                    OP_INSERT,
-                    listOf(data),
-                    listOf(mimeType),
-                    listOf(shouldIntercept)
+        // 记录失败不能影响已经算好的拦截结果（fail-open 只针对记录本身）
+        try {
+            if (service.recordingEnabled) {
+                service.insertRecordAsync(
+                    MediaProviderRecord(
+                        0,
+                        System.currentTimeMillis(),
+                        callingPkg,
+                        match,
+                        OP_INSERT,
+                        listOf(data),
+                        listOf(mimeType),
+                        listOf(shouldIntercept)
+                    )
                 )
-            )
+            }
+        } catch (t: Throwable) {
+            dlog("Failed to record insert usage: $t")
         }
 
         return chain.proceed()

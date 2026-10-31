@@ -26,9 +26,9 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.provider.MediaStore.Files.FileColumns
 import io.github.libxposed.api.XposedInterface
-import me.gm.cleaner.plugin.R
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_DELETE
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
+import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
@@ -201,10 +201,10 @@ class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker
         // There is a system confirm dialog before deletion, thus we don't intercept delete operation.
 
         /** RECORD - use async insert */
-        if (service.rootSp.getBoolean(
-                service.resources.getString(R.string.usage_record_key), true
-            )
-        ) {
+        // 写库的明细必须有界：删除前的 data 列表仍按原逻辑完整收集（只读路径检查要用全部
+        // 路径），但记录只带最多 MAX_DETAILS 条样本，并显式标记为「已截断的前置样本」。
+        if (service.recordingEnabled) {
+            val sampleSize = minOf(data.size, RecordPolicy.MAX_DETAILS)
             service.insertRecordAsync(
                 MediaProviderRecord(
                     0,
@@ -212,9 +212,11 @@ class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker
                     chain.callingPackage,
                     match,
                     OP_DELETE,
-                    data,
-                    mimeType,
-                    MutableList(data.size) { false }
+                    data.take(sampleSize),
+                    mimeType.take(sampleSize),
+                    MutableList(sampleSize) { false },
+                    sampleKind = if (sampleSize == 0) RecordPolicy.SAMPLE_NONE else RecordPolicy.SAMPLE_DETAILS,
+                    detailsTruncated = true,
                 )
             )
         }

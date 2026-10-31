@@ -19,28 +19,29 @@ package me.gm.cleaner.plugin.xposed
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.res.Resources
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.os.*
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import me.gm.cleaner.plugin.BuildConfig
 import me.gm.cleaner.plugin.IManagerService
 import me.gm.cleaner.plugin.IMediaChangeObserver
-import me.gm.cleaner.plugin.R
-import me.gm.cleaner.plugin.dao.MIGRATION_1_2
-import me.gm.cleaner.plugin.dao.MIGRATION_2_3
+import me.gm.cleaner.plugin.dao.MIGRATION_1_4
+import me.gm.cleaner.plugin.dao.MIGRATION_2_4
+import me.gm.cleaner.plugin.dao.MIGRATION_3_4
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.dao.MediaProviderRecordDao
 import me.gm.cleaner.plugin.dao.MediaProviderRecordDatabase
 import me.gm.cleaner.plugin.model.ParceledListSlice
 import me.gm.cleaner.plugin.model.SpIdentifiers
 import me.gm.cleaner.plugin.model.Templates
+import me.gm.cleaner.plugin.recording.RecordBuffer
+import me.gm.cleaner.plugin.recording.RecordPolicy
+import me.gm.cleaner.plugin.recording.RecordWriter
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import java.io.File
-import java.util.ArrayDeque
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,13 +70,14 @@ class ManagerService : IManagerService.Stub() {
 
     private var appUid: Int = -1
 
-    // Async database write mechanism
-    private val recordQueue = ArrayDeque<MediaProviderRecord>()
-    private val recordQueueLock = Any()
-    private val droppedRecordCount = AtomicLong(0)
-    private var writeHandler: Handler? = null
-    private var handlerThread: HandlerThread? = null
-    private val hasPendingWrite = AtomicBoolean(false)
+    /**
+     * 用量记录的唯一写者：SQL 打开/迁移/写入/清理/关闭都在它自己的 worker 线程上，
+     * hook 只把记录交给它的有界缓冲（见 [RecordBuffer]）。
+     */
+    private var recordWriter: RecordWriter? = null
+
+    /** hook 侧是否应当记录：写者可用且用量记录开关打开。 */
+    val recordingEnabled: Boolean get() = recordWriter?.enabled == true
 
     // ==================== 查询熔断配置 ====================
 
@@ -123,46 +125,55 @@ class ManagerService : IManagerService.Stub() {
                 MediaProviderRecordDatabase::class.java,
                 MEDIA_PROVIDER_USAGE_RECORD_DATABASE_NAME
             )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            // v1/v2 直接跳到 v4：不建索引、不批量删旧日志（旧表交给 RecordStore 的有界清理）
+            .addMigrations(MIGRATION_1_4, MIGRATION_2_4, MIGRATION_3_4)
+            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .build()
         dao = database.mediaProviderRecordDao()
-        
-        // Initialize async write handler
-        handlerThread = HandlerThread("MediaRecordWriter").also { it.start() }
-        writeHandler = object : Handler(handlerThread!!.looper) {
-            override fun handleMessage(msg: Message) {
-                if (msg.what == MSG_WRITE_RECORDS) {
-                    flushRecordQueue()
-                }
-            }
-        }
+
+        // 用量记录写者：首次打开数据库（含迁移）也在它自己的 worker 线程上完成
+        recordWriter = RecordWriter(
+            database,
+            context.getDatabasePath(MEDIA_PROVIDER_USAGE_RECORD_DATABASE_NAME),
+            usageRecordPreferenceEnabled(),
+            ::dispatchMediaChangeInternal,
+        )
 
         // 初始化远程配置
         initRemoteConfig()
-        writeHandler?.post { pruneOldRecords() }
 
         // 熔断配置来自 root 偏好；缺失或损坏时用默认值（阈值 0 = 关闭熔断）
         applyCircuitBreakerPreferences()
+    }
+
+    /**
+     * 用量记录开关。
+     *
+     * onCreate 时模块的 Resources 还没挂上（由 XposedInit 在 onCreate 之后赋值），
+     * 因此这里只能直接用键名；它必须与 R.string.usage_record_key 保持一致。
+     */
+    private fun usageRecordPreferenceEnabled(): Boolean = try {
+        rootSp.getBoolean(USAGE_RECORD_PREFERENCE_KEY, true)
+    } catch (t: Throwable) {
+        // 手改过的 JSON 值（类型不对）不能让 MediaProvider 起不来，退回默认值
+        L.e("ManagerService", "Invalid '$USAGE_RECORD_PREFERENCE_KEY' preference, using default", t)
+        true
     }
     
     /**
      * Clean up resources when service is being destroyed.
      * Should be called from Xposed hook when MediaProvider is shutting down.
      */
-    fun onDestroy() {
-        // Flush remaining records before shutdown
-        flushRecordQueueSync()
+    fun onDestroy() = close()
 
-        // Remove pending dispatch callbacks
-        writeHandler?.removeCallbacksAndMessages(null)
-        dispatchScheduled = false
-        
-        writeHandler = null
-        handlerThread?.quitSafely()
-        handlerThread = null
+    /**
+     * 释放资源。记录写者会先在它自己的线程上收尾（未落盘的诊断数据可以丢，
+     * 但 SQL 关闭必须在同一个线程上），然后才断开观察者与远程配置。
+     */
+    fun close() {
+        recordWriter?.close()
+        recordWriter = null
 
-        database.close()
-        
         // 清理远程配置重试线程
         remoteConfigFetcher?.stop()
 
@@ -281,112 +292,27 @@ class ManagerService : IManagerService.Stub() {
 
         return merged.toString()
     }
-    
+
+    /**
+     * 查询采样票据：同一「包 + 媒体集合 + 过滤状态 + 分钟窗口」只采一次明细，
+     * 其余命中只累加事件计数（见 [RecordBuffer]）。
+     */
+    fun queryRecordTicket(packageName: String, table: Int, filtered: Boolean): RecordBuffer.Ticket? =
+        recordWriter?.query(packageName, table, filtered, System.currentTimeMillis())
+
     /**
      * Insert record asynchronously to avoid blocking MediaProvider thread.
-     * Records are batched and written in background thread.
+     * Records go through the bounded buffer of [RecordWriter] and are batched by its worker.
      */
-    fun insertRecordAsync(record: MediaProviderRecord) {
-        if (enqueueRecord(record)) scheduleFlush()
+    fun insertRecordAsync(record: MediaProviderRecord, ticket: RecordBuffer.Ticket? = null) {
+        recordWriter?.offer(record, ticket)
     }
-    
+
     /**
      * Insert multiple records asynchronously.
      */
     fun insertRecordsAsync(records: List<MediaProviderRecord>) {
-        var enqueued = false
-        records.forEach { enqueued = enqueueRecord(it) || enqueued }
-        if (enqueued) scheduleFlush()
-    }
-
-    private fun enqueueRecord(record: MediaProviderRecord): Boolean {
-        if (writeHandler == null) return false
-        synchronized(recordQueueLock) {
-            if (recordQueue.size >= MAX_QUEUED_RECORDS) {
-                val dropped = droppedRecordCount.incrementAndGet()
-                if (dropped == 1L || dropped % DROPPED_RECORD_LOG_INTERVAL == 0L) {
-                    L.w(
-                        "ManagerService",
-                        "Dropped $dropped usage records because the writer queue is full",
-                    )
-                }
-                return false
-            }
-            recordQueue.offerLast(record)
-        }
-        return true
-    }
-
-    private fun drainRecordBatch(): List<MediaProviderRecord> = synchronized(recordQueueLock) {
-        buildList(minOf(recordQueue.size, MAX_BATCH_SIZE)) {
-            while (size < MAX_BATCH_SIZE) {
-                add(recordQueue.pollFirst() ?: break)
-            }
-        }
-    }
-
-    private fun hasQueuedRecords(): Boolean = synchronized(recordQueueLock) {
-        recordQueue.isNotEmpty()
-    }
-    
-    private fun scheduleFlush() {
-        if (hasPendingWrite.compareAndSet(false, true)) {
-            writeHandler?.sendEmptyMessageDelayed(MSG_WRITE_RECORDS, WRITE_DELAY_MS)
-        }
-    }
-    
-    private fun flushRecordQueue() {
-        hasPendingWrite.set(false)
-        val batch = drainRecordBatch()
-        
-        var persisted = false
-        if (batch.isNotEmpty()) {
-            try {
-                if (batch.size == 1) {
-                    dao.insert(batch[0])
-                } else {
-                    dao.insertAll(batch)
-                }
-                persisted = true
-            } catch (e: Exception) {
-                L.e("Failed to persist usage record batch", e)
-            }
-        }
-        
-        // If there are more records, schedule another flush
-        if (hasQueuedRecords()) {
-            scheduleFlush()
-        }
-        
-        // Dispatch media change after write
-        if (persisted) {
-            dispatchMediaChange()
-        }
-        maybePruneOldRecords()
-    }
-    
-    /**
-     * Synchronously flush all remaining records in the queue.
-     * Used during shutdown to ensure no records are lost.
-     */
-    private fun flushRecordQueueSync() {
-        while (hasQueuedRecords()) {
-            val batch = drainRecordBatch()
-            
-            if (batch.isNotEmpty()) {
-                try {
-                    if (batch.size == 1) {
-                        dao.insert(batch[0])
-                    } else {
-                        dao.insertAll(batch)
-                    }
-                } catch (e: Exception) {
-                    L.e("Failed to flush usage records", e)
-                }
-            } else {
-                break
-            }
-        }
+        records.forEach { insertRecordAsync(it) }
     }
 
     private val packageManagerService: IInterface by lazy {
@@ -467,6 +393,8 @@ class ManagerService : IManagerService.Stub() {
                 rootSp.write(what)
                 // 设置页改完立刻生效，不必等 MediaProvider 重启
                 applyCircuitBreakerPreferences()
+                // 关闭用量记录时同时作废正在收集的采样，并等当前这批写入结束
+                recordWriter?.setEnabled(usageRecordPreferenceEnabled())
             }
             SpIdentifiers.TEMPLATE_PREFERENCES -> {
                 // 过滤：只将本地模板写入 rule 文件，远程模板保留在 rule_remote
@@ -590,29 +518,39 @@ class ManagerService : IManagerService.Stub() {
         return RemoteConfigLogBuffer.toJson(100)
     }
 
+    /**
+     * 清空用量记录。
+     *
+     * 不再走 Room 的 clearAllTables()：那会整表删除并重建，旧实现还会把整库回收的代价
+     * 带进 MediaProvider 的 Binder 调用。现在只落一个持久的 id 截止点（立刻不可见），
+     * 物理删除由写者的有界维护任务慢慢回收（见 RecordStore）。
+     */
     override fun clearAllTables() {
         enforceCallerPermission()
-        val handler = writeHandler
-        if (handler == null || Looper.myLooper() == handler.looper) {
-            clearRecordsInternal()
-            return
-        }
-        val latch = CountDownLatch(1)
-        handler.post {
-            try {
-                clearRecordsInternal()
-            } finally {
-                latch.countDown()
-            }
-        }
-        if (!latch.await(CLEAR_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            throw IllegalStateException("Timed out clearing usage records")
-        }
+        checkNotNull(recordWriter) { "Record writer unavailable" }.clear()
+    }
+
+    /**
+     * 客户端（本模块 UI）按时间范围读取用量记录。
+     *
+     * 写者还没就绪时直接返回空结果：读路径不能替写者去打开/迁移数据库。
+     */
+    @Suppress("WrongConstant") // Values are validated by the client-query protocol before this call.
+    fun loadRecords(start: Long, end: Long, operations: IntArray): Cursor {
+        if (recordWriter?.ready != true) return MatrixCursor(EMPTY_RECORD_COLUMNS)
+        return dao.loadForTimeMillis(
+            maxOf(start, System.currentTimeMillis() - RecordPolicy.RETENTION_MS), end, operations,
+        )
     }
 
     override fun packageUsageTimes(operation: Int, packageNames: List<String>): Int {
         enforceCallerPermission()
-        return dao.packageUsageTimes(operation, packageNames.toTypedArray())
+        if (recordWriter?.ready != true) return 0
+        return dao.packageUsageTimes(
+            operation,
+            packageNames.toTypedArray(),
+            System.currentTimeMillis() - RecordPolicy.RETENTION_MS,
+        )
     }
 
     override fun registerMediaChangeObserver(observer: IMediaChangeObserver) {
@@ -625,63 +563,17 @@ class ManagerService : IManagerService.Stub() {
         observers.unregister(observer)
     }
 
-    private var lastDispatchTime = 0L
-    private var dispatchScheduled = false
-
     /**
-     * Dispatch media change with debouncing to avoid excessive notifications.
-     * Multiple calls within 500ms will be coalesced into a single notification.
-     * Uses a scheduled approach to batch multiple rapid changes.
+     * 请求一次「用量记录已变化」通知。
+     *
+     * 去抖与串行化交给 RecordWriter.signalChange（写者线程上执行，2 秒窗口合并），
+     * hook 线程不再自己维护 Handler 定时器。
      */
-    @Synchronized
     fun dispatchMediaChange() {
-        val now = SystemClock.uptimeMillis()
-        
-        // If we're within the debounce window, schedule a delayed dispatch
-        if (now - lastDispatchTime < DEBOUNCE_INTERVAL_MS) {
-            if (!dispatchScheduled) {
-                dispatchScheduled = true
-                writeHandler?.postDelayed({
-                    dispatchMediaChangeInternal()
-                }, DEBOUNCE_INTERVAL_MS - (now - lastDispatchTime))
-            }
-            return
-        }
-        
-        // Otherwise, dispatch immediately
-        dispatchMediaChangeInternal()
+        recordWriter?.signalChange()
     }
 
-    private fun clearRecordsInternal() {
-        writeHandler?.removeMessages(MSG_WRITE_RECORDS)
-        synchronized(recordQueueLock) { recordQueue.clear() }
-        hasPendingWrite.set(false)
-        database.clearAllTables()
-        dispatchMediaChange()
-    }
-
-    private var lastPruneTime = 0L
-
-    private fun maybePruneOldRecords() {
-        val now = System.currentTimeMillis()
-        if (now - lastPruneTime >= PRUNE_INTERVAL_MS) pruneOldRecords(now)
-    }
-
-    private fun pruneOldRecords(now: Long = System.currentTimeMillis()) {
-        try {
-            val deleted = dao.deleteOlderThan(now - RECORD_RETENTION_MS)
-            lastPruneTime = now
-            if (deleted > 0) dispatchMediaChange()
-        } catch (e: Exception) {
-            L.e("Failed to prune old usage records", e)
-        }
-    }
-    
     private fun dispatchMediaChangeInternal() {
-        val now = SystemClock.uptimeMillis()
-        lastDispatchTime = now
-        dispatchScheduled = false
-        
         var i = observers.beginBroadcast()
         while (i > 0) {
             i--
@@ -699,15 +591,11 @@ class ManagerService : IManagerService.Stub() {
     companion object {
         const val MEDIA_PROVIDER_USAGE_RECORD_DATABASE_NAME = "media_provider.db"
 
-        private const val MSG_WRITE_RECORDS = 1
-        private const val WRITE_DELAY_MS = 100L // Batch writes within 100ms
-        private const val MAX_BATCH_SIZE = 50
-        private const val MAX_QUEUED_RECORDS = 500
-        private const val DROPPED_RECORD_LOG_INTERVAL = 100L
-        private const val DEBOUNCE_INTERVAL_MS = 500L // Debounce interval for media change notifications
-        private const val CLEAR_TIMEOUT_SECONDS = 5L
-        private const val PRUNE_INTERVAL_MS = 6L * 60L * 60L * 1000L
-        private const val RECORD_RETENTION_MS = 90L * 24L * 60L * 60L * 1000L
+        /** 与 R.string.usage_record_key 一致（translatable=false）；见 usageRecordPreferenceEnabled。 */
+        private const val USAGE_RECORD_PREFERENCE_KEY = "usage_record"
+
+        /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
+        private val EMPTY_RECORD_COLUMNS = arrayOf("id")
     }
 }
 
