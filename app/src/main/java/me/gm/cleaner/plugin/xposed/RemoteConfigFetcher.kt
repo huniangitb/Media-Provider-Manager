@@ -17,6 +17,7 @@
 package me.gm.cleaner.plugin.xposed
 
 import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.model.TemplateCompat
 import me.gm.cleaner.plugin.util.L
 import android.os.Handler
 import android.os.HandlerThread
@@ -157,8 +158,9 @@ class RemoteConfigFetcher(
             RemoteConfigLogBuffer.log("Response length: ${response.length} chars")
             RemoteConfigLogBuffer.log("Response preview: ${response.take(200)}")
 
-            // JNI 已转换字段：hide_paths → filter_path，已剥离 injector 内部字段
-            val parsed = Template.GSON.fromJson(response, Array<Template>::class.java).toList()
+            // JNI 已转换字段：hide_paths → filter_path，已剥离 injector 内部字段；
+            // TemplateCompat 再兜一层历史键名 / 缺省值，坏条目只跳过该条
+            val parsed = TemplateCompat.parse(response)
             if (response.length <= 1000) {
                 RemoteConfigLogBuffer.log("Full JSON: $response")
             } else {
@@ -276,7 +278,7 @@ class RemoteConfigFetcher(
             return
         }
         try {
-            val parsed = Template.GSON.fromJson(body, Array<Template>::class.java).toList()
+            val parsed = TemplateCompat.parse(body)
             RemoteConfigLogBuffer.log("Restored ${parsed.size} templates from cache")
             cachedContent = body
             cachedTemplates = parsed

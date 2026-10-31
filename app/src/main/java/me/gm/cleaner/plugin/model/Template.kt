@@ -117,29 +117,18 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
 
     init {
         if (!json.isNullOrEmpty()) {
-            val parsed = Template.GSON.fromJson(json, Array<Template>::class.java)
-                ?: throw IllegalArgumentException("Template document must be a JSON array")
-            parsed.forEach { template ->
-                require(template.templateName.isNotBlank()) { "Template name must not be blank" }
-                require(template.hookOperation.isNotEmpty()) { "Template operation must not be empty" }
-                require(template.hookOperation.all { it == "query" || it == "insert" }) {
-                    "Unsupported template operation"
+            // 旧配置兼容：规整历史键名与缺省值，逐条解析；坏条目只跳过该条，
+            // 不再用 require() 让整份配置失效（那样一条坏模板会清空所有规则）。
+            val parsed = TemplateCompat.parse(json)
+            // 同名模板只保留第一条（旧版本可能产生重名，同样不该禁用全部规则）
+            val unique = LinkedHashMap<String, Template>()
+            for (template in parsed) {
+                if (unique.putIfAbsent(template.templateName, template) != null) {
+                    L.e("Templates", "dropped duplicate template name ${template.templateName}")
                 }
-                require(template.applyToApp?.none { it.isBlank() } != false) {
-                    "Application package name must not be blank"
-                }
-                require(template.permittedMediaTypes?.all { it in 0..6 } != false) {
-                    "Unsupported media type"
-                }
-                require(template.filterPath?.none { it.isBlank() } != false) {
-                    "Filter path must not be blank"
-                }
-            }
-            require(parsed.map { it.templateName }.distinct().size == parsed.size) {
-                "Template names must be unique"
             }
             // 丢弃无效的重定向规则（宁可少一条规则，也不能把整个存储重定向掉）
-            _values.addAll(parsed.map { sanitizeRedirectRules(it) })
+            _values.addAll(unique.values.map { sanitizeRedirectRules(it) })
         }
     }
     

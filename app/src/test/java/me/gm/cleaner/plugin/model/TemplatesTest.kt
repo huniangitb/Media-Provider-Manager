@@ -457,29 +457,33 @@ class TemplatesTest {
     // ---------------------------------------------------------- 文档校验
 
     @Test
-    fun invalidDocumentsAreRejected() {
-        // 模板名重复
-        assertThrows(IllegalArgumentException::class.java) {
-            load(
-                """
-                [
-                  {"template_name": "same", "hook_operation": ["query"]},
-                  {"template_name": "same", "hook_operation": ["insert"]}
-                ]
-                """
-            )
-        }
-        // 不支持的操作类型
-        assertThrows(IllegalArgumentException::class.java) {
-            load("""[{"template_name": "bad", "hook_operation": ["delete"]}]""")
-        }
-        // 空包名
-        assertThrows(IllegalArgumentException::class.java) {
+    fun invalidEntriesAreSkippedAndStructuralErrorsStillThrow() {
+        // 升级兼容：坏条目只跳过该条，不再让整份配置失效
+        // 模板名重复 → 保留第一条
+        val duplicates = load(
+            """
+            [
+              {"template_name": "same", "hook_operation": ["query"]},
+              {"template_name": "same", "hook_operation": ["insert"]}
+            ]
+            """
+        )
+        assertEquals(1, duplicates.values.size)
+        assertEquals(listOf("query"), duplicates.values.single().hookOperation)
+
+        // 不支持的操作类型 / 空包名 → 该条被跳过
+        assertTrue(load("""[{"template_name": "bad", "hook_operation": ["delete"]}]""").values.isEmpty())
+        assertTrue(
             load("""[{"template_name": "blank", "hook_operation": ["query"], "apply_to_app": [""]}]""")
-        }
-        // 不是 JSON 数组
+                .values.isEmpty()
+        )
+
+        // 结构性错误（不是 JSON 数组 / 不是合法 JSON）仍然抛出，由调用方整体禁用
         assertThrows(RuntimeException::class.java) {
             load("""{"template_name": "object"}""")
+        }
+        assertThrows(RuntimeException::class.java) {
+            load("not json at all")
         }
     }
 }

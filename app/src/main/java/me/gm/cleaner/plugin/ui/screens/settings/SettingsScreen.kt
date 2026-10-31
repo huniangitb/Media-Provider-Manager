@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.google.gson.JsonParser
 import me.gm.cleaner.plugin.R
 import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.model.TemplateCompat
 import me.gm.cleaner.plugin.ui.components.PreferenceGroup
 import me.gm.cleaner.plugin.ui.components.SectionHeader
 import me.gm.cleaner.plugin.ui.components.TopLevelTopBar
@@ -205,8 +206,10 @@ fun SettingsScreen(
                                         try {
                                             val parsed = JsonParser.parseString(text)
                                             require(parsed.isJsonArray)
-                                            Template.GSON.fromJson(text, Array<Template>::class.java)
-                                            onTemplateRestore(text)
+                                            // 走兼容层：旧键名 / 缺省值会被规整成当前 schema 再落盘
+                                            val restored = TemplateCompat.normalize(text)
+                                            require(TemplateCompat.parse(restored).isNotEmpty())
+                                            onTemplateRestore(restored)
                                             Toast.makeText(context, R.string.restore_ok, Toast.LENGTH_SHORT).show()
                                         } catch (_: Exception) {
                                             Toast.makeText(context, R.string.restore_fail_invalid, Toast.LENGTH_SHORT).show()

@@ -17,6 +17,7 @@
 package me.gm.cleaner.plugin.xposed
 
 import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.model.TemplateCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,7 +73,7 @@ class ConfigSubscriptionManager(
                             try {
                                 subscribeStatus = "active"
                                 RemoteConfigLogBuffer.log("Subscribe received: $json")
-                                val parsed = Template.GSON.fromJson(json, Array<Template>::class.java).toList()
+                                val parsed = TemplateCompat.parse(json)
                                 RemoteConfigLogBuffer.log("Subscribe parsed ${parsed.size} templates")
 
                                 remoteFile.parentFile?.mkdirs()
