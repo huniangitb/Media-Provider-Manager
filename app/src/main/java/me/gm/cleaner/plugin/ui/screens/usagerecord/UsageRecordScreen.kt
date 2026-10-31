@@ -7,6 +7,7 @@ import android.content.Context
 import android.icu.text.DateFormat
 import android.icu.util.TimeZone
 import android.text.format.DateUtils
+import android.text.format.Formatter
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -82,10 +83,12 @@ import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_INSERT
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_QUERY
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.dao.RootPreferences
+import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.ui.components.AppIcon
 import me.gm.cleaner.plugin.ui.components.EmptyStateCard
 import me.gm.cleaner.plugin.ui.components.TopLevelTopBar
 import me.gm.cleaner.plugin.ui.module.BinderViewModel
+import me.gm.cleaner.plugin.ui.module.usagerecord.RecordStorageStatus
 import me.gm.cleaner.plugin.ui.module.usagerecord.UsageRecordState
 import me.gm.cleaner.plugin.ui.module.usagerecord.UsageRecordViewModel
 
@@ -105,6 +108,9 @@ fun UsageRecordScreen(
     val recordsState by viewModel.recordsFlow.collectAsStateWithLifecycle(initialValue = null)
     val isSearching by viewModel.isSearchingFlow.collectAsStateWithLifecycle()
     val searchQuery by viewModel.queryTextFlow.collectAsStateWithLifecycle()
+    val storageState by viewModel.storageState.collectAsStateWithLifecycle()
+    var showClearConfirmation by remember { mutableStateOf(false) }
+    val clearError = stringResource(R.string.record_clear_error)
     var showFilterMenu by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var detailRecord by remember { mutableStateOf<MediaProviderRecord?>(null) }
@@ -125,6 +131,14 @@ fun UsageRecordScreen(
             binderViewModel.registerMediaChangeObserver(observer)
         }
         viewModel.reload()
+        // 进入页面时 reload 已经取过一次存储状态；停留期间再定时补一次，
+        // 因为维护任务在后台回收旧库时状态（maintenance/reader_busy…）会变化。
+        launch {
+            while (true) {
+                kotlinx.coroutines.delay(STORAGE_STATUS_REFRESH_MS)
+                viewModel.refreshStorage()
+            }
+        }
         try {
             awaitCancellation()
         } finally {
@@ -132,6 +146,33 @@ fun UsageRecordScreen(
                 binderViewModel.unregisterMediaChangeObserver(observer)
             }
         }
+    }
+
+    if (showClearConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirmation = false },
+            title = { Text(stringResource(R.string.menu_clear)) },
+            text = { Text(stringResource(R.string.record_clear_explanation)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirmation = false
+                        scope.launch {
+                            val result = runCatching { binderViewModel.clearAllTables() }
+                            if (result.isFailure) snackbarHostState.showSnackbar(clearError)
+                            viewModel.reload()
+                        }
+                    },
+                ) {
+                    Text(stringResource(R.string.confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirmation = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
     }
 
     if (showDatePicker) {
@@ -232,12 +273,8 @@ fun UsageRecordScreen(
                             DropdownMenuItem(
                                 text = { Text(stringResource(R.string.menu_clear)) },
                                 onClick = {
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            binderViewModel.clearAllTables()
-                                        }
-                                        viewModel.reload()
-                                    }
+                                    // 清空是不可撤销的破坏性操作，先弹二次确认再执行
+                                    showClearConfirmation = true
                                     showFilterMenu = false
                                 },
                                 leadingIcon = {
@@ -262,6 +299,26 @@ fun UsageRecordScreen(
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            // 存储状态：行数 / 占用字节 / 是否仍在清理旧库
+                            Text(
+                                text = storageSummary(storageState),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            storageStateMessage(storageState.state)?.let { message ->
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.record_policy_summary),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         AnimatedVisibility(visible = isSearching) {
                             OutlinedTextField(
                                 value = searchQuery,
@@ -374,7 +431,9 @@ private fun UsageRecordItem(
         OP_DELETE -> Color(0xFFD32F2F)
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val operationText = if (isIntercepted) {
+    // 整行删除线只用于「插入被拦截」；查询记录的 intercepted 是逐行明细的过滤状态，
+    // 删除则根本不会被拦截（有系统确认框），整行划掉会误导。
+    val operationText = if (isIntercepted && record.operation == OP_INSERT) {
         buildAnnotatedString {
             pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
             append("$operationLabel$timeStr")
@@ -422,6 +481,13 @@ private fun UsageRecordItem(
                     )
                 }
             }
+            Text(
+                // 列表里只放短标记，完整解释（查询采样语义）留给详情弹窗
+                text = recordExplanation(record, detailed = false),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 44.dp),
+            )
             record.data.firstOrNull()?.let { firstData ->
                 Text(
                     text = firstData,
@@ -462,6 +528,11 @@ private fun UsageRecordDetailDialog(
                     .heightIn(max = 360.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
+                Text(
+                    text = recordExplanation(record, detailed = true),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 record.data.forEachIndexed { index, data ->
                     val itemText = if (record.intercepted.getOrNull(index) == true) {
                         buildAnnotatedString {
@@ -477,7 +548,8 @@ private fun UsageRecordDetailDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onCopy(data) }
+                            // 明细被截断时复制出来的是不完整路径，直接禁用
+                            .clickable(enabled = !record.detailsTruncated) { onCopy(data) }
                             .padding(vertical = 12.dp),
                     )
                     if (index != record.data.lastIndex) {
@@ -493,3 +565,80 @@ private fun UsageRecordDetailDialog(
         },
     )
 }
+
+/** 顶部存储状态摘要：行数 / 占用字节 / 是否仍在清理旧库 / 丢弃计数。 */
+@Composable
+private fun storageSummary(status: RecordStorageStatus): String {
+    val context = LocalContext.current
+    val parts = mutableListOf(
+        stringResource(R.string.record_storage_rows, status.rows),
+        stringResource(R.string.record_storage_bytes, Formatter.formatFileSize(context, status.bytes)),
+    )
+    if (status.legacy) {
+        parts += stringResource(R.string.record_storage_legacy_cleanup)
+    }
+    if (status.dropped > 0) {
+        parts += stringResource(R.string.record_storage_dropped, status.dropped)
+    }
+    return parts.joinToString(" · ")
+}
+
+/** 把 RecordWriter 的状态机映射成一句说明；ready 状态无需额外提示。 */
+@Composable
+private fun storageStateMessage(state: String): String? {
+    val messageResId = when (state) {
+        "starting" -> R.string.record_storage_starting
+        "maintenance" -> R.string.record_storage_maintenance
+        "low_space" -> R.string.record_storage_low_space
+        "reader_busy" -> R.string.record_storage_busy
+        "reusable_space" -> R.string.record_storage_reusable
+        "error" -> R.string.record_storage_error
+        else -> null
+    } ?: return null
+    return stringResource(messageResId)
+}
+
+/**
+ * 一条记录的语义说明：代表多少次调用、明细采样于何时、是否被截断。
+ *
+ * 查询记录按「应用 + 媒体集合 + 过滤状态 + 一分钟窗口」聚合，明细只是其中一次采样，
+ * 不代表每次调用实际返回的结果；旧库导入的摘要只有计数，没有明细和拦截状态。
+ *
+ * @param detailed 详情弹窗用完整解释；列表项用短标记，避免每条记录都撑成一段话。
+ */
+@Composable
+private fun recordExplanation(record: MediaProviderRecord, detailed: Boolean): String {
+    if (record.sampleKind == RecordPolicy.SAMPLE_LEGACY) {
+        return stringResource(R.string.record_legacy_summary)
+    }
+    val parts = mutableListOf(stringResource(R.string.record_event_count, record.eventCount))
+    if (record.operation == OP_QUERY) {
+        if (detailed) {
+            parts += stringResource(R.string.record_query_sample)
+        }
+        if (record.filterApplied) {
+            parts += stringResource(R.string.record_filter_applied)
+        }
+    }
+    if (record.sampleKind == RecordPolicy.SAMPLE_NONE) {
+        parts += stringResource(R.string.record_no_details)
+    } else {
+        val sampleTime = DateUtils.formatDateTime(
+            LocalContext.current,
+            record.sampleTimeMillis,
+            DateUtils.FORMAT_SHOW_TIME,
+        )
+        parts += stringResource(R.string.record_sample_time, sampleTime)
+    }
+    if (record.detailsTruncated) {
+        parts += if (detailed) {
+            stringResource(R.string.record_details_truncated)
+        } else {
+            stringResource(R.string.record_details_truncated_short)
+        }
+    }
+    return parts.joinToString(" · ")
+}
+
+/** 存储状态的轮询间隔：模块侧只是读一个 volatile 字段，代价很低。 */
+private const val STORAGE_STATUS_REFRESH_MS = 15_000L

@@ -367,6 +367,14 @@ private fun AppOverviewCard(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                // packageUsageTimes 统计的是「保留期内（最多 7 天）event_count 之和」，不是历史累计：
+                // 关闭记录、清空记录或超出保留期都会让数字变小，补一句说明避免被当成完整累计。
+                Text(
+                    text = stringResource(R.string.usage_counts_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
         }
     }

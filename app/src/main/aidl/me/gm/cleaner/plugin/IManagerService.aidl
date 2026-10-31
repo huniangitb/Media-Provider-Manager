@@ -23,6 +23,9 @@ interface IManagerService {
 
     void unregisterMediaChangeObserver(in IMediaChangeObserver observer) = 33;
 
+    /** 用量记录存储状态（JSON：state / rows / bytes / wal_bytes / legacy / dropped） */
+    String getRecordStorageStatus() = 34;
+
     // ----- 远程配置接口 -----
 
     /** 读取远程配置（只读，返回 JSON 字符串）*/

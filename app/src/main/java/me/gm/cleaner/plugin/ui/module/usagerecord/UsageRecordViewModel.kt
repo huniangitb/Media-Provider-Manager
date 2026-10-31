@@ -39,6 +39,7 @@ import me.gm.cleaner.plugin.dao.RootPreferences
 import me.gm.cleaner.plugin.ktx.getValue
 import me.gm.cleaner.plugin.ktx.setValue
 import me.gm.cleaner.plugin.ui.module.BinderViewModel
+import org.json.JSONObject
 import java.util.Calendar
 
 class UsageRecordViewModel(
@@ -46,6 +47,10 @@ class UsageRecordViewModel(
     private val binderViewModel: BinderViewModel,
 ) : AndroidViewModel(application) {
     private val tag = "MPM/UsageRecordVM"
+
+    /** 模块侧有界存储状态（行数 / 字节 / 是否还在清理旧库）。 */
+    private val _storageState = MutableStateFlow(RecordStorageStatus())
+    val storageState: StateFlow<RecordStorageStatus> = _storageState.asStateFlow()
 
     private val _isSearchingFlow: MutableStateFlow<Boolean> = MutableStateFlow(false)
     val isSearchingFlow: StateFlow<Boolean> = _isSearchingFlow.asStateFlow()
@@ -133,6 +138,7 @@ class UsageRecordViewModel(
         start: Long, end: Long,
         isHideQuery: Boolean, isHideInsert: Boolean, isHideDelete: Boolean
     ): UsageRecordState = withContext(Dispatchers.IO) {
+        refreshStorageInternal()
         val packageManager = getApplication<Application>().packageManager
         val operations = mutableListOf<Int>()
         if (!isHideQuery) {
@@ -164,6 +170,16 @@ class UsageRecordViewModel(
     private val isHideQueryFlow: StateFlow<Boolean> = RootPreferences.isHideQueryFlowable.asFlow()
     private val isHideInsertFlow: StateFlow<Boolean> = RootPreferences.isHideInsertFlowable.asFlow()
     private val isHideDeleteFlow: StateFlow<Boolean> = RootPreferences.isHideDeleteFlowable.asFlow()
+
+    /** 拉取一次存储状态；跨进程调用在 BinderViewModel 里已经切到 IO 线程。 */
+    private suspend fun refreshStorageInternal() {
+        _storageState.value = RecordStorageStatus.parse(binderViewModel.recordStorageStatus())
+    }
+
+    /** 供界面定时刷新存储状态（维护任务回收旧库期间状态会变化）。 */
+    fun refreshStorage() {
+        viewModelScope.launch { refreshStorageInternal() }
+    }
 
     fun reload() {
         _recordsFlow.value = UsageRecordState.Loading
@@ -216,4 +232,34 @@ class UsageRecordViewModel(
 sealed class UsageRecordState {
     data object Loading : UsageRecordState()
     data class Done(val list: List<MediaProviderRecord>) : UsageRecordState()
+}
+
+/**
+ * 用量记录有界存储的状态快照。
+ *
+ * 来自模块进程 RecordWriter.statusJson：
+ * state / rows / bytes / wal_bytes / legacy / dropped。
+ * 解析失败或模块未激活时退化为 state=error，界面据此提示「存储暂不可用」。
+ */
+data class RecordStorageStatus(
+    val state: String = "starting",
+    val rows: Long = 0,
+    val bytes: Long = 0,
+    val walBytes: Long = 0,
+    val legacy: Boolean = false,
+    val dropped: Long = 0,
+) {
+    companion object {
+        fun parse(json: String?): RecordStorageStatus = runCatching {
+            val obj = JSONObject(json ?: "")
+            RecordStorageStatus(
+                state = obj.optString("state", "error"),
+                rows = obj.optLong("rows", 0),
+                bytes = obj.optLong("bytes", 0),
+                walBytes = obj.optLong("wal_bytes", 0),
+                legacy = obj.optBoolean("legacy", false),
+                dropped = obj.optLong("dropped", 0),
+            )
+        }.getOrElse { RecordStorageStatus(state = "error") }
+    }
 }

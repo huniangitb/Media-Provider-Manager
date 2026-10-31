@@ -553,6 +553,17 @@ class ManagerService : IManagerService.Stub() {
         )
     }
 
+    /**
+     * 用量记录存储状态（JSON）。
+     *
+     * [RecordWriter.statusJson] 由写者线程在每次维护后更新，这里只是读一个 volatile 字段，
+     * 不会碰数据库，可以安全地被 UI 反复轮询。
+     */
+    override fun getRecordStorageStatus(): String {
+        enforceCallerPermission()
+        return recordWriter?.statusJson ?: "{\"state\":\"starting\"}"
+    }
+
     override fun registerMediaChangeObserver(observer: IMediaChangeObserver) {
         enforceCallerPermission()
         observers.register(observer)

@@ -38,6 +38,7 @@ import me.gm.cleaner.plugin.model.SpIdentifiers.TEMPLATE_PREFERENCES
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @HiltViewModel
 class BinderViewModel @Inject constructor(
@@ -225,9 +226,30 @@ class BinderViewModel @Inject constructor(
     fun getRemoteConfigLogs(): String? =
         serviceCall("getRemoteConfigLogs") { getRemoteConfigLogs() }
 
-    fun clearAllTables() {
-        serviceCall("clearAllTables") {
-            clearAllTables()
+    /**
+     * 读取用量记录存储状态（JSON）。
+     *
+     * 跨进程调用统一放到 IO 线程（本仓库约定：主线程不发起 Binder 往返）；
+     * 模块侧只是读一个 volatile 字段，代价很低，可以安全地定时轮询。
+     */
+    suspend fun recordStorageStatus(): String = withContext(Dispatchers.IO) {
+        serviceCall("getRecordStorageStatus") { getRecordStorageStatus() }
+            ?: "{\"state\":\"error\"}"
+    }
+
+    /**
+     * 清空用量记录。
+     *
+     * 与读接口不同，这里的失败要能被 UI 看见（清空是用户显式动作，静默失败会让用户
+     * 误以为记录已删除），因此不再用 [serviceCall] 吞掉异常，而是交给调用方展示提示。
+     */
+    suspend fun clearAllTables(): Unit = withContext(Dispatchers.IO) {
+        val remote = service ?: error("Module service is unavailable")
+        try {
+            remote.clearAllTables()
+        } catch (failure: Exception) {
+            handleRemoteFailure("clearAllTables", failure)
+            throw failure
         }
     }
 
