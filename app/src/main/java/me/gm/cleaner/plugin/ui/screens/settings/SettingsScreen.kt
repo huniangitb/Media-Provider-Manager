@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -18,13 +19,17 @@ import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.google.gson.JsonParser
 import me.gm.cleaner.plugin.R
@@ -43,6 +49,7 @@ import me.gm.cleaner.plugin.ui.components.PreferenceGroup
 import me.gm.cleaner.plugin.ui.components.SectionHeader
 import me.gm.cleaner.plugin.ui.components.TopLevelTopBar
 import me.gm.cleaner.plugin.ui.navigation.AppRoute
+import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import org.json.JSONObject
 
 @Composable
@@ -61,6 +68,23 @@ fun SettingsScreen(
     }
     var usageRecord by remember(rootSpJson) {
         mutableStateOf(prefs.optBoolean("usage_record", true))
+    }
+    // 0 = 关闭熔断；键缺省时用 QueryCircuitBreaker 的默认阈值，与 hook 侧读到的一致
+    var queryRateLimit by remember(rootSpJson) {
+        mutableStateOf(
+            prefs.optInt(
+                QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY,
+                QueryCircuitBreaker.DEFAULT_THRESHOLD_PER_MINUTE,
+            )
+        )
+    }
+    var rateLimitDialog by remember { mutableStateOf(false) }
+    // 两个设置项共用 root 配置：写回时都要带上对方的值，否则会把另一项覆盖成默认
+    val persistRootSettings: () -> Unit = {
+        val updated = JSONObject(prefs.toString())
+        updated.put("usage_record", usageRecord)
+        updated.put(QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY, queryRateLimit)
+        onRootSettingsChange(updated.toString())
     }
 
     Scaffold(
@@ -101,11 +125,33 @@ fun SettingsScreen(
                             icon = Icons.Default.Tune,
                             onCheckedChange = { newValue ->
                                 usageRecord = newValue
-                                val updated = JSONObject(prefs.toString())
-                                updated.put("usage_record", newValue)
-                                onRootSettingsChange(updated.toString())
+                                persistRootSettings()
                             },
                         )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.query_rate_limit_title),
+                            summary = stringResource(R.string.query_rate_limit_summary),
+                            checked = queryRateLimit > 0,
+                            icon = Icons.Default.Speed,
+                            onCheckedChange = { enabled ->
+                                queryRateLimit = if (enabled) {
+                                    QueryCircuitBreaker.DEFAULT_THRESHOLD_PER_MINUTE
+                                } else {
+                                    0
+                                }
+                                persistRootSettings()
+                            },
+                        )
+                        if (queryRateLimit > 0) {
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            SettingsValueItem(
+                                title = stringResource(R.string.query_rate_limit_value_title),
+                                summary = stringResource(R.string.query_rate_limit_value_summary),
+                                value = stringResource(R.string.query_rate_limit_value, queryRateLimit),
+                                onClick = { rateLimitDialog = true },
+                            )
+                        }
                     }
                 }
             }
@@ -173,6 +219,95 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (rateLimitDialog) {
+        QueryRateLimitDialog(
+            initial = queryRateLimit,
+            onDismiss = { rateLimitDialog = false },
+            onConfirm = { value ->
+                queryRateLimit = value
+                persistRootSettings()
+                rateLimitDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun QueryRateLimitDialog(
+    initial: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    val min = QueryCircuitBreaker.MIN_THRESHOLD_PER_MINUTE
+    val max = QueryCircuitBreaker.MAX_THRESHOLD_PER_MINUTE
+    var input by remember {
+        mutableStateOf(initial.coerceIn(min, max).toString())
+    }
+    val value = input.toIntOrNull()
+    val valid = value != null && value in min..max
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.query_rate_limit_dialog_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { text ->
+                        input = text.filter { character -> character.isDigit() }.take(5)
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = !valid,
+                    label = { Text(stringResource(R.string.query_rate_limit_dialog_label)) },
+                )
+                Text(
+                    text = stringResource(R.string.query_rate_limit_dialog_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = valid, onClick = { value?.let(onConfirm) }) {
+                Text(stringResource(R.string.confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
+@Composable
+private fun SettingsValueItem(
+    title: String,
+    summary: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
     }
 }
 

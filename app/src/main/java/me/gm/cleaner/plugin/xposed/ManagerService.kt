@@ -34,6 +34,7 @@ import me.gm.cleaner.plugin.model.ParceledListSlice
 import me.gm.cleaner.plugin.model.SpIdentifiers
 import me.gm.cleaner.plugin.model.Templates
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
@@ -55,6 +56,12 @@ class ManagerService : IManagerService.Stub() {
     val rootSp by lazy { JsonFileSpImpl(File(context.filesDir, "root")) }
     val ruleSp by lazy { TemplatesJsonFileSpImpl(File(context.filesDir, "rule")) }
 
+    /**
+     * 按包查询熔断：某个应用查询频率异常时，本模块不再为它付出 hook 代价。
+     * 阈值/冷却都来自 root 配置（见 [applyCircuitBreakerPreferences]）。
+     */
+    internal val queryCircuitBreaker = QueryCircuitBreaker()
+
     // 远程配置 —— 只读，优先级最低
     private var remoteSp: JsonFileSpImpl? = null
     private var remoteConfigFetcher: RemoteConfigFetcher? = null
@@ -69,6 +76,36 @@ class ManagerService : IManagerService.Stub() {
     private var writeHandler: Handler? = null
     private var handlerThread: HandlerThread? = null
     private val hasPendingWrite = AtomicBoolean(false)
+
+    // ==================== 查询熔断配置 ====================
+
+    /**
+     * 把 root 偏好里的熔断配置应用到 [queryCircuitBreaker]。
+     *
+     * 只改这两个字段，不重建实例：正在计数的窗口不该因为改配置而被清空。
+     * 手改过的 JSON 值不能让 MediaProvider 崩溃 —— 类型不对或超出范围都退回默认值。
+     */
+    private fun applyCircuitBreakerPreferences() {
+        val breaker = queryCircuitBreaker
+        breaker.thresholdPerWindow = rootIntPreference(
+            QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY,
+            QueryCircuitBreaker.DEFAULT_THRESHOLD_PER_MINUTE,
+        ).coerceAtLeast(0)
+        breaker.cooldownMillis = rootIntPreference(
+            QueryCircuitBreaker.PREFERENCE_COOLDOWN_SECONDS_KEY,
+            (QueryCircuitBreaker.DEFAULT_COOLDOWN_MS / 1000L).toInt(),
+        ).toLong().times(1000L).coerceIn(
+            QueryCircuitBreaker.MIN_COOLDOWN_MS,
+            QueryCircuitBreaker.MAX_COOLDOWN_MS,
+        )
+    }
+
+    private fun rootIntPreference(key: String, default: Int): Int = try {
+        rootSp.getInt(key, default)
+    } catch (t: Throwable) {
+        L.e("ManagerService", "Invalid root preference '$key', using default $default", t)
+        default
+    }
 
     private fun enforceCallerPermission() {
         val callingUid = Binder.getCallingUid()
@@ -103,6 +140,9 @@ class ManagerService : IManagerService.Stub() {
         // 初始化远程配置
         initRemoteConfig()
         writeHandler?.post { pruneOldRecords() }
+
+        // 熔断配置来自 root 偏好；缺失或损坏时用默认值（阈值 0 = 关闭熔断）
+        applyCircuitBreakerPreferences()
     }
     
     /**
@@ -423,7 +463,11 @@ class ManagerService : IManagerService.Stub() {
     override fun writeSp(who: Int, what: String) {
         enforceCallerPermission()
         when (who) {
-            SpIdentifiers.ROOT_PREFERENCES -> rootSp.write(what)
+            SpIdentifiers.ROOT_PREFERENCES -> {
+                rootSp.write(what)
+                // 设置页改完立刻生效，不必等 MediaProvider 重启
+                applyCircuitBreakerPreferences()
+            }
             SpIdentifiers.TEMPLATE_PREFERENCES -> {
                 // 过滤：只将本地模板写入 rule 文件，远程模板保留在 rule_remote
                 val remoteJson = remoteSp?.read()

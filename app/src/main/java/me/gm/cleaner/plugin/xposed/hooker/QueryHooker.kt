@@ -71,6 +71,22 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             L.e("QueryHooker", "handleClientQuery: callingPkg='$callingPkg', uri=$uri")
             return handleClientQuery(projection, queryArgs)
         }
+
+        // 按包查询熔断：某应用查询频率异常时直接放行原始查询，本模块不再为它付出任何代价。
+        // （2026-10-25 事故：单个应用 380 次/秒，把 hook 成本放大到 MediaProvider 188% CPU。）
+        // 必须排在 matchUri / 模板快照 / Bundle 拷贝之前，被熔断的调用只碰自己的计数器。
+        // 隐私权衡（与上游一致）：被熔断期间该应用的过滤与记录都不生效，但 trip/recover 一定打日志。
+        when (service.queryCircuitBreaker.record(callingPkg)) {
+            QueryCircuitBreaker.TRIPPED -> {
+                logCircuitEvent(callingPkg, tripped = true)
+                return chain.proceed()
+            }
+
+            QueryCircuitBreaker.TRIPPED_NOW -> return chain.proceed()
+
+            QueryCircuitBreaker.RECOVERED -> logCircuitEvent(callingPkg, tripped = false)
+        }
+
         L.e("QueryHooker", "matchUri: uri=$uri")
         val table = try {
             chain.matchUri(uri, chain.isCallingPackageAllowedHidden)
@@ -174,6 +190,31 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
 
         // 反向重定向：只使用当前调用应用自己的模板（hasRedirect 已在入口按作用域算好）
         return if (hasRedirect) RedirectCursorWrapper(c, templates, callingPkg) else c
+    }
+
+    /**
+     * 熔断状态变化必须留痕：被熔断的应用会「悄悄」失去过滤，用户至少能在日志里看到原因。
+     *
+     * 只在 trip / recover 的瞬间调用（TRIPPED_NOW 是静默的），所以热路径上没有额外分配。
+     * 本分支的 MediaProviderRecord 没有 trip/recover 的 sample kind，故这里只打日志、
+     * 不写用量记录（与上游的差异，见移植报告）。
+     */
+    private fun logCircuitEvent(callingPackage: String, tripped: Boolean) {
+        val breaker = service.queryCircuitBreaker
+        if (tripped) {
+            L.e(
+                "QueryHooker",
+                "Circuit breaker tripped for '$callingPackage' after " +
+                    "${breaker.takeTripWindowCount(callingPackage)} queries in one minute; " +
+                    "passing its queries through unfiltered for ${breaker.cooldownMillis / 1000}s",
+            )
+        } else {
+            L.e(
+                "QueryHooker",
+                "Circuit breaker recovered for '$callingPackage'; " +
+                    "${breaker.takeSuppressed(callingPackage)} queries bypassed filtering while tripped",
+            )
+        }
     }
 
     /**
