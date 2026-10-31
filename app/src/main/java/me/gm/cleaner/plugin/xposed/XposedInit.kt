@@ -16,6 +16,7 @@
 
 package me.gm.cleaner.plugin.xposed
 
+import android.annotation.SuppressLint
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -106,6 +107,9 @@ class XposedInit : XposedModule() {
      *
      * 这是对迁移前 handleLoadPackage 中 hook ContentProvider.attachInfo beforeHookedMethod 的还原。
      */
+    // 模块必须反射调用 ContentProvider.attachInfo 才能在 installContentProviders 之前装好 hook；
+    // 这是 Xposed 模块的固有做法（API 36 起该反射被标记为受限），故显式抑制这条 lint。
+    @SuppressLint("SoonBlockedPrivateApi")
     @Throws(Throwable::class)
     private fun hookContentProviderAttachInfo() {
         L.d("Hooking ContentProvider.attachInfo for MediaProvider")

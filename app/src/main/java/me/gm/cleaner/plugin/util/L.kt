@@ -69,14 +69,14 @@ object L {
      * Check if a specific log level is enabled
      */
     @JvmStatic
-    fun isLoggable(level: Int): Boolean = level >= minLogLevel
+    fun isLevelEnabled(level: Int): Boolean = level >= minLogLevel
     
     /**
      * Log a debug message. Only outputs in DEBUG builds.
      */
     @JvmStatic
     fun d(message: String) {
-        if (isLoggable(DEBUG)) {
+        if (isLevelEnabled(DEBUG)) {
             Log.d(TAG, message)
         }
     }
@@ -86,7 +86,7 @@ object L {
      */
     @JvmStatic
     fun d(tag: String, message: String) {
-        if (isLoggable(DEBUG)) {
+        if (isLevelEnabled(DEBUG)) {
             Log.d(TAG, "$tag: $message")
         }
     }
@@ -96,7 +96,7 @@ object L {
      */
     @JvmStatic
     fun i(message: String) {
-        if (isLoggable(INFO)) {
+        if (isLevelEnabled(INFO)) {
             Log.i(TAG, message)
         }
     }
@@ -106,7 +106,7 @@ object L {
      */
     @JvmStatic
     fun i(tag: String, message: String) {
-        if (isLoggable(INFO)) {
+        if (isLevelEnabled(INFO)) {
             Log.i(TAG, "$tag: $message")
         }
     }
@@ -116,7 +116,7 @@ object L {
      */
     @JvmStatic
     fun w(message: String) {
-        if (isLoggable(WARNING)) {
+        if (isLevelEnabled(WARNING)) {
             Log.w(TAG, message)
         }
     }
@@ -126,7 +126,7 @@ object L {
      */
     @JvmStatic
     fun w(tag: String, message: String) {
-        if (isLoggable(WARNING)) {
+        if (isLevelEnabled(WARNING)) {
             Log.w(TAG, "$tag: $message")
         }
     }
@@ -136,7 +136,7 @@ object L {
      */
     @JvmStatic
     fun e(message: String) {
-        if (isLoggable(ERROR)) {
+        if (isLevelEnabled(ERROR)) {
             Log.e(TAG, message)
         }
     }
@@ -146,7 +146,7 @@ object L {
      */
     @JvmStatic
     fun e(tag: String, message: String) {
-        if (isLoggable(ERROR)) {
+        if (isLevelEnabled(ERROR)) {
             Log.e(TAG, "$tag: $message")
         }
     }
@@ -156,7 +156,7 @@ object L {
      */
     @JvmStatic
     fun e(message: String, throwable: Throwable) {
-        if (isLoggable(ERROR)) {
+        if (isLevelEnabled(ERROR)) {
             Log.e(TAG, message, throwable)
         }
     }
@@ -166,7 +166,7 @@ object L {
      */
     @JvmStatic
     fun e(tag: String, message: String, throwable: Throwable) {
-        if (isLoggable(ERROR)) {
+        if (isLevelEnabled(ERROR)) {
             Log.e(TAG, "$tag: $message", throwable)
         }
     }
@@ -177,7 +177,7 @@ object L {
      */
     @JvmStatic
     fun v(message: String) {
-        if (isLoggable(VERBOSE)) {
+        if (isLevelEnabled(VERBOSE)) {
             Log.v(TAG, message)
         }
     }
@@ -187,7 +187,7 @@ object L {
      */
     @JvmStatic
     fun v(tag: String, message: String) {
-        if (isLoggable(VERBOSE)) {
+        if (isLevelEnabled(VERBOSE)) {
             Log.v(TAG, "$tag: $message")
         }
     }
@@ -203,7 +203,7 @@ object L {
     @JvmStatic
     @JvmOverloads
     fun dlog(message: String, windowMs: Long = DEFAULT_DEBOUNCE_MS) {
-        if (!isLoggable(DEBUG)) return
+        if (!isLevelEnabled(DEBUG)) return
         
         val now = System.currentTimeMillis()
         val lastTime = debounceCache[message]
@@ -239,7 +239,7 @@ object L {
     @JvmStatic
     @JvmOverloads
     fun dlog(tag: String, message: String, windowMs: Long = DEFAULT_DEBOUNCE_MS) {
-        if (!isLoggable(DEBUG)) return
+        if (!isLevelEnabled(DEBUG)) return
         
         val key = "$tag:$message"
         val now = System.currentTimeMillis()
@@ -281,7 +281,7 @@ object L {
      */
     @JvmStatic
     fun enter(method: String, vararg args: Any?) {
-        if (isLoggable(VERBOSE)) {
+        if (isLevelEnabled(VERBOSE)) {
             val argsStr = if (args.isEmpty()) "" else args.joinToString(", ") { 
                 it?.let { "${it.javaClass.simpleName}=$it" } ?: "null"
             }
@@ -294,7 +294,7 @@ object L {
      */
     @JvmStatic
     fun exit(method: String, result: Any? = null) {
-        if (isLoggable(VERBOSE)) {
+        if (isLevelEnabled(VERBOSE)) {
             val resultStr = result?.let { "${it.javaClass.simpleName}=$it" } ?: "void"
             Log.v(TAG, "← $method = $resultStr")
         }
@@ -305,7 +305,7 @@ object L {
      */
     @JvmStatic
     fun dumpHeader(title: String) {
-        if (isLoggable(DEBUG)) {
+        if (isLevelEnabled(DEBUG)) {
             Log.d(TAG, "${"*".repeat(10)} $title ${"*".repeat(10)}")
         }
     }
@@ -315,7 +315,7 @@ object L {
      */
     @JvmStatic
     fun dumpFooter() {
-        if (isLoggable(DEBUG)) {
+        if (isLevelEnabled(DEBUG)) {
             Log.d(TAG, "${"*".repeat(30)}")
         }
     }

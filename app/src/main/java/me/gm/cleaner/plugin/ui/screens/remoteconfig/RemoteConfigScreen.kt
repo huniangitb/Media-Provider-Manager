@@ -166,13 +166,15 @@ fun RemoteConfigScreen(
     val isConnected = lastPull > 0 && errorMsg == null && !isRetryingStatus
 
     val context = androidx.compose.ui.platform.LocalContext.current
+    // 组合期取文案，避免在 remember/协程里读 LocalContext 的资源（配置变更后会过期）
+    val neverLabel = stringResource(R.string.remote_never)
 
-    val lastPullTime = remember(lastPull) {
+    val lastPullTime = remember(lastPull, neverLabel) {
         if (lastPull > 0) {
             java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
                 .format(java.util.Date(lastPull))
         } else {
-            context.getString(R.string.remote_never)
+            neverLabel
         }
     }
 
@@ -493,14 +495,16 @@ private fun RemoteTemplateCard(template: Template) {
                 )
             }
             if (!template.applyToApp.isNullOrEmpty()) {
-                val appNames = remember(template.applyToApp) {
+                val allAppsLabel = stringResource(R.string.remote_template_all_apps)
+                val injectedOnlyLabel = stringResource(R.string.remote_template_injected_only)
+                val appNames = remember(template.applyToApp, template.globalInject, allAppsLabel, injectedOnlyLabel) {
                     val pm = context.packageManager
                     template.applyToApp.map { pkg ->
                         if (pkg == "*") {
                             if (template.globalInject) {
-                                context.getString(R.string.remote_template_all_apps)
+                                allAppsLabel
                             } else {
-                                context.getString(R.string.remote_template_injected_only)
+                                injectedOnlyLabel
                             }
                         } else {
                             try {

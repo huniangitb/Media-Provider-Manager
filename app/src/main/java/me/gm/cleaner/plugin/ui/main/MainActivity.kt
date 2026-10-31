@@ -187,6 +187,8 @@ private fun DrawerHeader(
     var isRefreshing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // 在组合期取好文案：协程里再调 LocalContext 的资源会在配置变更后拿到过期内容（lint 也会报）
+    val activatedMessage = stringResource(R.string.module_activated)
     var pollingJob by remember { mutableStateOf<Job?>(null) }
 
     suspend fun refreshActivationState() {
@@ -219,11 +221,7 @@ private fun DrawerHeader(
                 if (active) {
                     activationState = ModuleActivationState.Active
                     moduleVersion = withContext(Dispatchers.IO) { binderViewModel.moduleVersion }
-                    Toast.makeText(
-                        context,
-                        context.getString(R.string.module_activated),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    Toast.makeText(context, activatedMessage, Toast.LENGTH_SHORT).show()
                     break
                 }
                 delay(500)

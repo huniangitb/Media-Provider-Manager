@@ -98,6 +98,9 @@ fun UsageRecordScreen(
     onOpenDrawer: () -> Unit,
 ) {
     val context = LocalContext.current
+    // 回调（复制）里需要格式化文案；用 LocalResources 而不是 LocalContext.current，
+    // 配置变更后不会拿到过期的资源（同时满足 lint 的 LocalContextGetResourceValueCall）
+    val resources = androidx.compose.ui.platform.LocalResources.current
     val scope = rememberCoroutineScope()
     val viewModel = remember(binderViewModel) {
         UsageRecordViewModel(
@@ -399,7 +402,7 @@ fun UsageRecordScreen(
                 clipboardManager.setPrimaryClip(ClipData.newPlainText(null, data))
                 detailRecord = null
                 scope.launch {
-                    snackbarHostState.showSnackbar(context.getString(R.string.copied, data))
+                    snackbarHostState.showSnackbar(resources.getString(R.string.copied, data))
                 }
             },
         )
