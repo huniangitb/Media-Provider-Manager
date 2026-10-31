@@ -17,8 +17,13 @@
 package me.gm.cleaner.plugin.xposed
 
 import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ProviderInfo
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.MediaStore
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
@@ -29,10 +34,14 @@ import me.gm.cleaner.plugin.xposed.hooker.FileHooker
 import me.gm.cleaner.plugin.xposed.hooker.InsertHooker
 import me.gm.cleaner.plugin.xposed.hooker.QueryHooker
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class XposedInit : XposedModule() {
 
     private var service: ManagerService? = null
+
+    /** attachInfo 可能被多次调用（多 authority / 重复 attach），只允许安装一次业务 hook */
+    private val mediaProviderHooksInstalled = AtomicBoolean(false)
 
     @Throws(Throwable::class)
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
@@ -174,6 +183,11 @@ class XposedInit : XposedModule() {
      */
     @Throws(Throwable::class)
     private fun onMediaProviderLoaded(mediaProvider: Class<*>, context: Context) {
+        // 幂等：重复 attach 不再重复安装 hook（否则同一个调用会被拦截多次）
+        if (!mediaProviderHooksInstalled.compareAndSet(false, true)) {
+            L.e("MediaProviderLoaded", "Hooks already installed, skipping duplicate init")
+            return
+        }
         L.e("MediaProviderLoaded: loaded ${mediaProvider.name}")
 
         // 用 MediaProvider 类自身的 classLoader
@@ -193,49 +207,125 @@ class XposedInit : XposedModule() {
         service = mgr
         L.e("MediaProviderLoaded", "ManagerService initialized")
 
-        // hook 业务方法：遍历类继承链每层 declaredMethods，按名匹配
-        // 等价于迁移前 XposedBridge.hookAllMethods(mediaProvider, "queryInternal", ...)
+        // hook 业务方法：遍历类继承链每层 declaredMethods，**先校验参数签名再 hook**。
+        // 只按方法名 hook 会在签名不同的 ROM 上把 hooker 挂到参数布局不符的重载上，
+        // 而 hooker 是按固定下标取参数的 —— 那会读错参数（过滤/重定向错乱）而不是报错。
+        // 因此只挂签名可识别的重载；识别不到就放弃（fail-open：宁可模块不生效，也不能改坏
+        // MediaProvider 的查询），并把方法签名 dump 出来便于定位。
         try {
             var hookedQuery = 0
             var hookedInsert = 0
             var hookedDelete = 0
+            var skippedQuery = 0
+            var skippedInsert = 0
+            var skippedDelete = 0
             var c: Class<*>? = mediaProvider
             while (c != null && c != Any::class.java && c != Object::class.java) {
                 for (method in c.declaredMethods) {
                     when (method.name) {
-                        "queryInternal" -> {
-                            hook(method).intercept(QueryHooker(mgr))
-                            hookedQuery++
-                            L.e("MediaProviderLoaded", "Hooked queryInternal: ${method.toGenericString()}")
+                        "queryInternal" -> if (isQueryInternalSignature(method.parameterTypes)) {
+                            if (tryHook(method, QueryHooker(mgr))) {
+                                hookedQuery++
+                                L.e("MediaProviderLoaded", "Hooked queryInternal: ${method.toGenericString()}")
+                            }
+                        } else {
+                            skippedQuery++
                         }
-                        "insertFile" -> {
-                            hook(method).intercept(InsertHooker(mgr))
-                            hookedInsert++
-                            L.e("MediaProviderLoaded", "Hooked insertFile: ${method.toGenericString()}")
+
+                        "insertFile" -> if (isInsertFileSignature(method.parameterTypes)) {
+                            if (tryHook(method, InsertHooker(mgr))) {
+                                hookedInsert++
+                                L.e("MediaProviderLoaded", "Hooked insertFile: ${method.toGenericString()}")
+                            }
+                        } else {
+                            skippedInsert++
                         }
-                        "deleteInternal" -> {
-                            hook(method).intercept(DeleteHooker(mgr))
-                            hookedDelete++
-                            L.e("MediaProviderLoaded", "Hooked deleteInternal: ${method.toGenericString()}")
+
+                        "deleteInternal" -> if (isDeleteInternalSignature(method.parameterTypes)) {
+                            if (tryHook(method, DeleteHooker(mgr))) {
+                                hookedDelete++
+                                L.e("MediaProviderLoaded", "Hooked deleteInternal: ${method.toGenericString()}")
+                            }
+                        } else {
+                            skippedDelete++
                         }
                     }
                 }
                 c = c.superclass
             }
-            L.e("MediaProviderLoaded", "Hook installation summary: queryInternal=$hookedQuery, insertFile=$hookedInsert, deleteInternal=$hookedDelete")
+            L.e(
+                "MediaProviderLoaded",
+                "Hook installation summary: queryInternal=$hookedQuery (skipped $skippedQuery), " +
+                    "insertFile=$hookedInsert (skipped $skippedInsert), " +
+                    "deleteInternal=$hookedDelete (skipped $skippedDelete)",
+            )
             if (hookedQuery == 0) {
-                L.e("MediaProviderLoaded", "queryInternal NOT FOUND on ${mediaProvider.name} — query records will be missing")
+                L.e("MediaProviderLoaded", "queryInternal NOT hooked on ${mediaProvider.name} — fail-open, query hooks disabled")
                 dumpMediaProviderMethods(mediaProvider)
             }
             if (hookedInsert == 0) {
-                L.e("MediaProviderLoaded", "insertFile NOT FOUND on ${mediaProvider.name}")
+                L.e("MediaProviderLoaded", "insertFile NOT hooked on ${mediaProvider.name} — fail-open, insert hooks disabled")
             }
             if (hookedDelete == 0) {
-                L.e("MediaProviderLoaded", "deleteInternal NOT FOUND on ${mediaProvider.name}")
+                L.e("MediaProviderLoaded", "deleteInternal NOT hooked on ${mediaProvider.name} — fail-open, delete hooks disabled")
             }
         } catch (t: Throwable) {
             L.e("Error hooking MediaProvider methods", t)
         }
+    }
+
+    /** 单个重载 hook 失败不应影响其它重载 */
+    private fun tryHook(
+        method: java.lang.reflect.Method,
+        hooker: io.github.libxposed.api.XposedInterface.Hooker,
+    ): Boolean = try {
+        hook(method).intercept(hooker)
+        true
+    } catch (t: Throwable) {
+        L.e("MediaProviderLoaded", "Failed to hook ${method.toGenericString()}", t)
+        false
+    }
+
+    /**
+     * queryInternal(Uri, String[], Bundle, CancellationSignal)
+     * 与 QueryHooker 读取的参数下标一致（0=uri, 1=projection, 2=queryArgs, 3=signal）。
+     */
+    private fun isQueryInternalSignature(params: Array<Class<*>>): Boolean =
+        params.size >= 4 &&
+            params[0] == Uri::class.java &&
+            params[1].isArray &&
+            params[2] == Bundle::class.java &&
+            params[3] == CancellationSignal::class.java
+
+    /**
+     * insertFile：
+     * - R+：(?, ?, int match, Uri, Bundle extras, ContentValues, int mediaType) —— 与 InsertHooker 下标一致
+     * - Q：(?, int match, Uri, ContentValues, int mediaType)
+     */
+    private fun isInsertFileSignature(params: Array<Class<*>>): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            params.size >= 7 &&
+                params[2] == Int::class.javaPrimitiveType &&
+                params[3] == Uri::class.java &&
+                params[4] == Bundle::class.java &&
+                params[5] == ContentValues::class.java &&
+                params[6] == Int::class.javaPrimitiveType
+
+        else ->
+            params.size >= 5 &&
+                params[1] == Int::class.javaPrimitiveType &&
+                params[2] == Uri::class.java &&
+                params[3] == ContentValues::class.java &&
+                params[4] == Int::class.javaPrimitiveType
+    }
+
+    /** deleteInternal：R+ 是 (Uri, Bundle)；Q 是 (Uri, String selection, String[] selectionArgs) */
+    private fun isDeleteInternalSignature(params: Array<Class<*>>): Boolean = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            params.size >= 2 && params[0] == Uri::class.java && params[1] == Bundle::class.java
+
+        else ->
+            params.size >= 3 && params[0] == Uri::class.java && params[1] == String::class.java
     }
 
     @Throws(Throwable::class)
