@@ -108,8 +108,12 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         }
 
         /** INTERCEPT */
-        val filteredTemplates = service.ruleSp.templates.getFilteredTemplates(javaClass, chain.callingPackage)
-        val shouldIntercept = service.ruleSp.templates
+        // 规则可能被热替换，这里取一次快照 + 只解析一次调用包名，
+        // 保证同一次拦截内模板与包名一致（也避免热路径反复反射）
+        val callingPkg = chain.callingPackage
+        val templates = service.ruleSp.templates
+        val filteredTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
+        val shouldIntercept = templates
             .applyTemplates(filteredTemplates, listOf(data), listOf(mimeType)).first()
         if (shouldIntercept) {
             return null
@@ -118,14 +122,14 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         // 只读路径检查：若 data 在 readOnlyPaths 中则拒绝写入
         if (!data.isNullOrEmpty()) {
             try {
-                if (service.ruleSp.templates.isReadOnlyPath(data, chain.callingPackage)) {
+                if (templates.isReadOnlyPath(data, callingPkg)) {
                     return null
                 }
             } catch (_: Exception) {}
 
-            // 重定向：若 data 匹配 redirect_rules.source，改写 values[DATA] 为 target
+            // 重定向：只应用当前应用自己的模板，改写 values[DATA] 为 target
             try {
-                val redirectData = service.ruleSp.templates.resolveRedirect(data, chain.callingPackage)
+                val redirectData = templates.resolveRedirect(data, callingPkg)
                 if (redirectData != data) {
                     values.put(MediaStore.MediaColumns.DATA, redirectData)
                 }
@@ -141,7 +145,7 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
                 MediaProviderRecord(
                     0,
                     System.currentTimeMillis(),
-                    chain.callingPackage,
+                    callingPkg,
                     match,
                     OP_INSERT,
                     listOf(data),

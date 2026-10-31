@@ -39,7 +39,9 @@ open class JsonFileSpImpl(src: File) : SharedPreferencesWrapper() {
     }
 
     protected open fun validateContent(what: String) {
-        JSONObject(what)
+        // 空内容代表「恢复默认 / 清空」，与 read() 的语义一致；老版本安装可能留下空文件，
+        // 通过 Binder 恢复设置时也应接受（与上游 a0b75b0 "allow restoring legacy empty preferences" 对齐）
+        if (what.isNotEmpty()) JSONObject(what)
     }
 
     private fun parseDelegate(content: String?): JsonSharedPreferencesImpl {

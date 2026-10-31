@@ -158,6 +158,8 @@
     <string name="apps_selected_count">%d app(s) selected</string>
     <string name="template_save_validation">Please provide a name and select at least one operation</string>
     <string name="template_name_exists">Template name already exists</string>
+    <string name="template_no_app_warning">This template is not bound to any app, so its rules will not take effect. Create templates from the app detail page instead.</string>
+    <string name="redirect_source_invalid">Source can\'t be the storage root — that would redirect every app\'s files.</string>
     <string name="save_template_failed">Failed to save. Module may be inactive.</string>
     <string name="template_saved">Template saved</string>
     <string name="template_save_button">Save</string>

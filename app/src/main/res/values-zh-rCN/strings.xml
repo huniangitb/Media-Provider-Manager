@@ -126,6 +126,8 @@
     <string name="apps_selected_count">已选择 %d 个应用</string>
     <string name="template_save_validation">请填写模板名并至少选择一个挂钩操作</string>
     <string name="template_name_exists">模板名已存在</string>
+    <string name="template_no_app_warning">该模板未绑定任何应用，规则不会生效。请从应用详情页创建模板。</string>
+    <string name="redirect_source_invalid">源路径不能是存储根目录，否则会把所有应用的文件一起重定向。</string>
     <string name="create_new_template">创建新模板</string>
     <string name="add_to_template">添加到模板</string>
     <string name="applied_templates_count">已应用模板（%d）</string>

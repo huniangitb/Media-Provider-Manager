@@ -28,10 +28,14 @@ import me.gm.cleaner.plugin.model.Templates
  * 当远程配置定义了 redirect_rules（source → target），
  * 数据库中实际文件路径是 target 前缀，但应用查询到的结果应显示为 source 前缀。
  * 此类在 getString 中拦截 _data 列，将 target 前缀替换回 source。
+ *
+ * [packageName] 是发起查询的应用：只使用该应用自己的模板做反向重写，
+ * 否则 A 应用的重定向规则会把 B 应用的路径也改写成 A 的虚拟路径。
  */
 class RedirectCursorWrapper(
     cursor: Cursor,
     private val templates: Templates,
+    private val packageName: String,
 ) : CursorWrapper(cursor) {
 
     private var dataColumnIndex: Int = -1
@@ -48,7 +52,7 @@ class RedirectCursorWrapper(
         val value = super.getString(columnIndex)
         if (value == null) return null
         return if (columnIndex == ensureDataColumnIndex()) {
-            templates.reverseRedirect(value)
+            templates.reverseRedirect(value, packageName)
         } else {
             value
         }
@@ -59,7 +63,7 @@ class RedirectCursorWrapper(
         if (value == null) return null
         if (columnIndex != ensureDataColumnIndex()) return value
         val path = String(value, Charsets.UTF_8)
-        val reversed = templates.reverseRedirect(path)
+        val reversed = templates.reverseRedirect(path, packageName)
         return reversed.toByteArray(Charsets.UTF_8)
     }
 

@@ -60,6 +60,13 @@ android {
     lint {
         checkDependencies true
     }
+    testOptions {
+        unitTests {
+            // JVM 单测里 android.jar 的方法返回默认值而不是抛 "Stub!"：
+            // FileUtils 依赖 Environment.getExternalStorageDirectory() 退回默认存储根
+            returnDefaultValues = true
+        }
+    }
     namespace 'me.gm.cleaner.plugin'
     externalNativeBuild {
         cmake {
@@ -117,6 +124,9 @@ dependencies {
     implementation libs.kotlinx.coroutines.core
     implementation libs.kotlinx.serialization.json
     implementation libs.hiddenapibypass
+
+    testImplementation libs.junit
+    testImplementation libs.libxposed.api
 
     debugImplementation libs.leakcanary.android
 }

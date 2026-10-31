@@ -68,6 +68,25 @@ class RemoteConfigFetcher(
     var cachedTemplates: List<Template> = emptyList()
         private set
 
+    /**
+     * 模板变更回调。
+     *
+     * 后台重试、缓存恢复、损坏清理都会改动 [cachedTemplates]，通过该回调让
+     * ManagerService 重建 hook 侧使用的 Templates 实例，避免出现
+     * 「UI 显示新规则、hook 仍用旧规则」的不一致。
+     */
+    @Volatile
+    var onTemplatesChanged: (() -> Unit)? = null
+
+    private fun notifyTemplatesChanged() {
+        val callback = onTemplatesChanged ?: return
+        try {
+            callback()
+        } catch (t: Throwable) {
+            L.e("RemoteConfigFetcher", "onTemplatesChanged failed", t)
+        }
+    }
+
     /** 是否正在后台重试 */
     @Volatile
     var isRetrying: Boolean = false
@@ -157,6 +176,7 @@ class RemoteConfigFetcher(
             lastError = null
             retryCount = 0
             cancelRetry()
+            notifyTemplatesChanged()
 
             RemoteConfigLogBuffer.log("=== Pull SUCCESS (${parsed.size} templates) ===")
             true
@@ -170,6 +190,7 @@ class RemoteConfigFetcher(
             remoteSp.write("")
             cachedContent = null
             cachedTemplates = emptyList()
+            notifyTemplatesChanged()
             RemoteConfigLogBuffer.log("CACHE CLEARED: corrupted content removed")
 
             scheduleRetry()
@@ -245,6 +266,7 @@ class RemoteConfigFetcher(
             remoteSp.write("")
             cachedContent = null
             cachedTemplates = emptyList()
+            notifyTemplatesChanged()
             lastError = "本地缓存读取失败，已自动清除"
             return
         }
@@ -259,6 +281,7 @@ class RemoteConfigFetcher(
             cachedContent = body
             cachedTemplates = parsed
             lastError = null
+            notifyTemplatesChanged()
         } catch (e: Exception) {
             val preview = body.take(200)
             RemoteConfigLogBuffer.log("Cache restore FAILED: ${e.javaClass.simpleName}: ${e.message} | preview: $preview")
@@ -267,6 +290,7 @@ class RemoteConfigFetcher(
             remoteSp.write("")
             cachedContent = null
             cachedTemplates = emptyList()
+            notifyTemplatesChanged()
             lastError = "本地缓存损坏，已自动清除"
             RemoteConfigLogBuffer.log("Corrupted cache file cleared")
         }

@@ -7,7 +7,7 @@
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
  *
- *     required by applicable law or agreed to in writing, software
+ * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
@@ -19,11 +19,22 @@ package me.gm.cleaner.plugin.xposed.hooker
 import android.os.Environment
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.util.L
-import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.util.FileUtils
 import java.io.File
 
-class FileHooker(private val service: ManagerService?) : XposedInterface.Hooker {
+/**
+ * File.mkdir / File.mkdirs hook。
+ *
+ * 唯一注入点是 com.android.providers.downloads 进程（见 XposedInit），该进程没有
+ * ManagerService，因此这里只做「拒绝在非标准目录下创建目录」这一件事：
+ * 外置存储下的 mkdir 只允许落在 Environment.STANDARD_DIRECTORIES 与 Android/ 内。
+ *
+ * 路径重定向 / 只读路径不在这里处理：
+ * - 落盘重定向由 InsertHooker 改写 MediaStore 的 _data 完成；
+ * - 只读校验在 InsertHooker / DeleteHooker 里按调用应用作用域完成。
+ * 如果将来要在该进程也做规则拦截，需要先接入 ManagerService，再按进程包名过滤模板。
+ */
+class FileHooker : XposedInterface.Hooker {
     companion object {
         private val reentryGuard = ThreadLocal.withInitial { false }
     }
@@ -34,44 +45,17 @@ class FileHooker(private val service: ManagerService?) : XposedInterface.Hooker 
 
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
-        // 防止递归：重定向路径的 mkdir 触发同一个 Xposed hook
+        // 防止递归：拒绝逻辑本身可能触发同一个 Xposed hook
         if (reentryGuard.get() == true) return chain.proceed()
         try {
             reentryGuard.set(true)
             val file = chain.thisObject as? File ?: return chain.proceed()
-            val filePath = file.absolutePath
 
-            // 1) 原有限制：非标准目录拒绝
             if (FileUtils.contains(FileUtils.externalStorageDirPath, file) &&
                 standardParents.none { FileUtils.contains(it, file) }
             ) {
                 L.d("rejected ${chain.executable.name}: $file")
                 return false
-            }
-
-            // 2) 只读路径检查
-            val templates = service?.ruleSp?.templates
-            if (templates != null) {
-                try {
-                    if (templates.isReadOnlyPath(filePath)) {
-                        return false
-                    }
-                } catch (_: Exception) {}
-            }
-
-            // 3) 重定向：若匹配 redirect_rules.source，则在 target 创建，返回 true
-            if (templates != null) {
-                try {
-                    val redirectData = templates.resolveRedirect(filePath)
-                    if (redirectData != filePath) {
-                        val targetFile = File(redirectData)
-                        return when (chain.executable.name) {
-                            "mkdir" -> targetFile.mkdir()
-                            "mkdirs" -> targetFile.mkdirs()
-                            else -> null
-                        }
-                    }
-                } catch (_: Exception) {}
             }
 
             return chain.proceed()

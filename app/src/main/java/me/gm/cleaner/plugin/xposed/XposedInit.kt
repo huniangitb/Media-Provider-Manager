@@ -256,11 +256,11 @@ class XposedInit : XposedModule() {
         val fileClass = File::class.java
         try {
             val mkdir = fileClass.getDeclaredMethod("mkdir")
-            hook(mkdir).intercept(FileHooker(null))
+            hook(mkdir).intercept(FileHooker())
             L.d("Hooked File.mkdir")
 
             val mkdirs = fileClass.getDeclaredMethod("mkdirs")
-            hook(mkdirs).intercept(FileHooker(null))
+            hook(mkdirs).intercept(FileHooker())
             L.d("Hooked File.mkdirs")
         } catch (t: Throwable) {
             L.e("Error hooking File operations", t)

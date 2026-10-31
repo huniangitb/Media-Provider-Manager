@@ -166,6 +166,10 @@ fun CreateTemplateScreen(
             Toast.makeText(context, R.string.template_save_validation, Toast.LENGTH_SHORT).show()
             return false
         }
+        // 模板必须绑定应用才会生效（见 Templates.appliesTo 的 fail-closed 语义）
+        if (originalPackageNames.isNullOrEmpty()) {
+            Toast.makeText(context, R.string.template_no_app_warning, Toast.LENGTH_LONG).show()
+        }
 
         // 跨进程读取放到 IO 线程，避免阻塞主线程
         val existingJson = withContext(Dispatchers.IO) { binderViewModel.readTemplateSp() }
@@ -477,6 +481,10 @@ fun CreateTemplateScreen(
 
             // 添加重定向规则对话框
             if (showRedirectDialog) {
+                // 源路径是存储根会把所有应用的文件一起重定向，禁止保存
+                val dialogSourceIsRoot = dialogSource.isNotBlank() &&
+                        Template.resolveDisplayPath(dialogSource).trimEnd('/') ==
+                        Template.resolveDisplayPath("/").trimEnd('/')
                 AlertDialog(
                     onDismissRequest = { showRedirectDialog = false },
                     title = { Text(stringResource(R.string.add_redirect_rule)) },
@@ -494,6 +502,13 @@ fun CreateTemplateScreen(
                                     text = "↳ ${Template.resolveDisplayPath(dialogSource)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.outline,
+                                )
+                            }
+                            if (dialogSourceIsRoot) {
+                                Text(
+                                    text = stringResource(R.string.redirect_source_invalid),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
                                 )
                             }
                             OutlinedTextField(
@@ -514,7 +529,7 @@ fun CreateTemplateScreen(
                     },
                     confirmButton = {
                         TextButton(onClick = {
-                            if (dialogSource.isNotBlank() && dialogTarget.isNotBlank()) {
+                            if (dialogSource.isNotBlank() && dialogTarget.isNotBlank() && !dialogSourceIsRoot) {
                                 editableRedirectRules.add(
                                     Template.RedirectRule(source = dialogSource, target = dialogTarget)
                                 )

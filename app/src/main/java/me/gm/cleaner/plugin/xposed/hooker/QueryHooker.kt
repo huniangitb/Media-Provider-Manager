@@ -8,8 +8,8 @@
  *     http://www.apache.org/licenses/LICENSE-2.0
  *
  *     required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *     distributed under the License is distributed on an "AS IS" BASIS,
+ *     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
@@ -30,11 +30,11 @@ import androidx.core.os.bundleOf
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.BuildConfig
 import me.gm.cleaner.plugin.R
-import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_QUERY
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
+import me.gm.cleaner.plugin.model.Template
+import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
-import me.gm.cleaner.plugin.xposed.util.FilteredCursor
 import me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper
 import java.util.function.Consumer
 import java.util.function.Function
@@ -80,6 +80,20 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         }
         L.e("QueryHooker", "matchUri result: table=$table")
 
+        // 规则快照：一次查询内模板保持一致；取用按调用应用作用域（应用专属 → 传统全局 → 被动全局）
+        val templates = service.ruleSp.templates
+        val scopedTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
+        val shouldRecord = isUsageRecordEnabled()
+        // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
+        // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
+        val hasRedirect = templates
+            .getApplicableTemplates(callingPkg)
+            .any { t -> !t.redirectRules.isNullOrEmpty() }
+        if (scopedTemplates.isEmpty() && !shouldRecord && !hasRedirect) {
+            L.e("QueryHooker", "SKIP: no applicable template for '$callingPkg', no redirect, record disabled")
+            return chain.proceed()
+        }
+
         /** PARSE */
         val query = Bundle(queryArgs)
         query.remove(INCLUDED_DEFAULT_DIRECTORIES)
@@ -87,27 +101,27 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         val honoredArgs = Consumer<String> { t ->
             honoredArgsSet.add(t)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val databaseUtilsClass = Class.forName(
-                    "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
-                )
-                val resolveQueryArgs = databaseUtilsClass.getDeclaredMethod(
-                    "resolveQueryArgs", Bundle::class.java, Consumer::class.java,
-                    Function::class.java
-                )
-                resolveQueryArgs.isAccessible = true
-                val thisObj = chain.thisObject ?: return chain.proceed().also { L.e("QueryHooker", "SKIP: thisObject is null for resolveQueryArgs") }
-                resolveQueryArgs.invoke(null, query, honoredArgs,
-                    Function<String, String> { t ->
-                        val ensureCustomCollator = findMethodUp(thisObj.javaClass, "ensureCustomCollator", String::class.java)
-                            ?: return@Function t
-                        ensureCustomCollator.invoke(thisObj, t) as String
-                    }
-                )
-            } catch (t: Throwable) {
-                L.e("QueryHooker", "Error in resolveQueryArgs: $t")
-            }
+        resolveQueryArgs(chain, query, honoredArgs)
+        recoverAbusiveQueryArgs(chain, uri, query)
+
+        /** FILTER PUSHDOWN */
+        // 关键顺序：过滤条件必须在 getQueryBuilder / 分页之前合进 Bundle，
+        // 这样 MediaProvider 的 LIMIT/OFFSET 作用在「已过滤」的结果集上，
+        // 而不是像旧的 FilteredCursor 那样先分页再丢行（漏行、页长不足）。
+        val sqlFilter = QueryFilter.build(scopedTemplates, table)
+        val unfilteredQuery = if (sqlFilter == null) query else Bundle(query)
+        if (sqlFilter != null) {
+            val merged = QueryFilter.merge(
+                query.getString(ContentResolver.QUERY_ARG_SQL_SELECTION),
+                query.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS),
+                sqlFilter,
+            )
+            query.putString(ContentResolver.QUERY_ARG_SQL_SELECTION, merged.clause)
+            query.putStringArray(
+                ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
+                merged.arguments.toTypedArray(),
+            )
+            L.e("QueryHooker", "pushdown filter for '$callingPkg': ${merged.clause} args=${merged.arguments}")
         }
 
         val dataProjection = when {
@@ -132,183 +146,277 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             return chain.proceed()
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val getTargetSdk = findMethodUp(thisObj.javaClass, "getCallingPackageTargetSdkVersion")
-                if (getTargetSdk != null) {
-                    val targetSdkVersion = getTargetSdk.invoke(thisObj) as Int
-                    val databaseUtilsClass = Class.forName(
-                        "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
-                    )
-                    if (targetSdkVersion < Build.VERSION_CODES.R) {
-                        val recoverAbusiveSortOrder = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSortOrder", Bundle::class.java)
-                        recoverAbusiveSortOrder.isAccessible = true
-                        recoverAbusiveSortOrder.invoke(null, query)
-
-                        val recoverAbusiveLimit = databaseUtilsClass.getDeclaredMethod("recoverAbusiveLimit", Uri::class.java, Bundle::class.java)
-                        recoverAbusiveLimit.isAccessible = true
-                        recoverAbusiveLimit.invoke(null, uri, query)
-                    }
-                    if (targetSdkVersion < Build.VERSION_CODES.Q) {
-                        val recoverAbusiveSelection = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSelection", Bundle::class.java)
-                        recoverAbusiveSelection.isAccessible = true
-                        recoverAbusiveSelection.invoke(null, query)
-                    }
-                }
-            } catch (t: Throwable) {
-                dlog("Error in targetSdkVersion processing: $t")
-            }
+        val c = executeQuery(qb, helper, table, uri, query, dataProjection, signal)
+        if (c == null) {
+            // 过滤条件被 MediaProvider 拒绝（列不存在 / SQL 语法差异）：退回原始查询，
+            // 宁可这次漏过滤，也不能让应用完全查不了库。
+            L.e("QueryHooker", "qb.query failed, falling back to the unfiltered query. uri=$uri, callingPackage=$callingPkg")
+            return chain.proceed()
         }
 
-        val c = try {
-            when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
-                    // 不能直接用 getDeclaredMethod 精确匹配参数类型，因为 QB 的 query 方法
-                    // 参数类型在不同 Android 版本上可能不同（如 DatabaseHelper/SQLiteDatabase）。
-                    // 用 findMethodsUp 按名查找 + 参数个数匹配，还原 XposedHelpers.callMethod 行为
-                    val qbQuery = findMethodsUp(qb.javaClass, "query").firstOrNull { m ->
-                        m.parameterCount == 4
-                    }
-                    if (qbQuery == null) {
-                        L.e("QueryHooker", "qb.query(4 params) not found on ${qb.javaClass.name}")
-                        return chain.proceed()
-                    }
-                    qbQuery.isAccessible = true
-                    qbQuery.invoke(qb, helper, dataProjection, query, signal)
-                }
+        // 过滤已经下推到 SQL：此时的空结果是「全被拦截」，不能 proceed（proceed 会跑未过滤的原始查询）
+        if (c.count == 0 && sqlFilter == null) {
+            c.close()
+            return chain.proceed()
+        }
+        dlog("Query returned ${c.count} items")
 
-                Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> {
-                    val selection = query.getString(ContentResolver.QUERY_ARG_SQL_SELECTION)
-                    val selectionArgs =
-                        query.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)
-                    val sortOrder =
-                        query.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER) ?: let {
-                            if (query.containsKey(ContentResolver.QUERY_ARG_SORT_COLUMNS)) {
-                                val createSqlSortClause = findMethodsUp(ContentResolver::class.java, "createSqlSortClause").firstOrNull { m ->
-                                    m.parameterCount == 1
-                                }
-                                if (createSqlSortClause != null) {
-                                    createSqlSortClause.isAccessible = true
-                                    createSqlSortClause.invoke(null, query) as String?
-                                } else null
-                            } else {
-                                null
-                            }
-                        }
-                    val groupBy = if (table == MediaTables.AUDIO_ARTISTS_ID_ALBUMS) "audio.album_id"
-                    else null
-                    val having = null
-                    val limit = uri.getQueryParameter("limit")
-
-                    val getWritableDb = findMethodsUp(helper?.javaClass ?: return chain.proceed(), "getWritableDatabase").firstOrNull()
-                    val db = getWritableDb?.let { it.isAccessible = true; it.invoke(helper) }
-
-                    val qbQuery = findMethodsUp(qb.javaClass, "query").firstOrNull { m ->
-                        m.parameterCount == 9
-                    }
-                    if (qbQuery == null) {
-                        L.e("QueryHooker", "qb.query(9 params) not found on ${qb.javaClass.name}")
-                        return chain.proceed()
-                    }
-                    qbQuery.isAccessible = true
-                    qbQuery.invoke(qb, db, dataProjection, selection, selectionArgs, groupBy, having, sortOrder, limit, signal)
-                }
-
-                else -> throw UnsupportedOperationException()
-            } as Cursor
-        } catch (t: Throwable) {
-                        L.e("QueryHooker", "Error in qb.query: $t")
-                        return chain.proceed()
-                    }
-
-        // Track if cursor was handed off to avoid double-close
-        var cursorHandled = false
         try {
-            if (c.count == 0) {
-                // querying nothing.
-                return chain.proceed()
+            if (shouldRecord) {
+                recordQueryUsage(
+                    chain, thisObj, helper, table, uri, unfilteredQuery,
+                    scopedTemplates, sqlFilter != null, c, signal,
+                )
             }
-            dlog("Query returned ${c.count} items")
-            val dataColumn = c.getColumnIndex(FileColumns.DATA)
-            val mimeTypeColumn = c.getColumnIndex(FileColumns.MIME_TYPE)
-
-            // Single pass: traverse cursor and collect data
-            val data = mutableListOf<String>()
-            val mimeType = mutableListOf<String>()
-            while (c.moveToNext()) {
-                data += if (dataColumn >= 0) c.getString(dataColumn) else ""
-                mimeType += if (mimeTypeColumn >= 0) c.getString(mimeTypeColumn) else ""
-            }
-
-            // Batch apply templates once for all items
-            val filteredTemplates = service.ruleSp.templates.getFilteredTemplates(javaClass, chain.callingPackage)
-            val shouldIntercept = service.ruleSp.templates.applyTemplates(filteredTemplates, data, mimeType)
-
-            // Compute filter indices (items NOT intercepted)
-            val filterIndices = shouldIntercept.mapIndexedNotNull { index, intercepted ->
-                if (!intercepted) index else null
-            }.toIntArray()
-
-            /** INTERCEPT */
-            if (filterIndices.isEmpty()) {
-                cursorHandled = true
-                // 重定向：若有 redirect_rules 匹配，包裹结果游标做路径重写
-                val hasRedirect = filteredTemplates.any { t -> !t.redirectRules.isNullOrEmpty() }
-                val result = if (hasRedirect) {
-                    RedirectCursorWrapper(FilteredCursor.createUsingFilter(c, intArrayOf()), service.ruleSp.templates)
-                } else {
-                    FilteredCursor.createUsingFilter(c, intArrayOf())
-                }
-                recordQueryUsage(chain, table, data, mimeType, shouldIntercept)
-                return result
-            } else {
-                c.moveToFirst()
-                cursorHandled = true
-                val resultCursor = FilteredCursor.createUsingFilter(c, filterIndices)
-                // 重定向：若有 redirect_rules 匹配，包裹结果游标做路径重写
-                val hasRedirect = filteredTemplates.any { t -> !t.redirectRules.isNullOrEmpty() }
-                val result = if (hasRedirect) {
-                    RedirectCursorWrapper(resultCursor, service.ruleSp.templates)
-                } else {
-                    resultCursor
-                }
-                recordQueryUsage(chain, table, data, mimeType, shouldIntercept)
-                return result
-            }
-        } finally {
-            if (!cursorHandled) {
-                c.close()
-            }
+        } catch (t: Throwable) {
+            L.e("QueryHooker", "Failed to record query usage", t)
         }
+
+        // 反向重定向：只使用当前调用应用自己的模板（hasRedirect 已在入口按作用域算好）
+        return if (hasRedirect) RedirectCursorWrapper(c, templates, callingPkg) else c
     }
 
-    @Throws(Throwable::class)
+    /**
+     * 用量记录。
+     *
+     * 过滤下推到 SQL 之后，主游标里只剩「放行」的行，被拦截的行看不到；
+     * 所以要在下推的情况下用**未过滤**的查询另取一份样本（最多 [MAX_SIZE] 行，代价有界），
+     * 再用 [QueryFilter.rejectsSample]（与 SQL 条件同源）反推 shouldIntercept。
+     */
     private fun recordQueryUsage(
         chain: XposedInterface.Chain,
+        thisObj: Any,
+        helper: Any?,
         table: Int,
-        data: List<String>,
-        mimeType: List<String>,
-        shouldIntercept: List<Boolean>
+        uri: Uri,
+        unfilteredQuery: Bundle,
+        scopedTemplates: List<Template>,
+        filterApplied: Boolean,
+        cursor: Cursor,
+        signal: CancellationSignal?,
     ) {
-        /** RECORD - use async insert */
-        if (service.rootSp.getBoolean(
-                service.resources.getString(R.string.usage_record_key), true
+        val rows = if (filterApplied) {
+            querySampleRows(thisObj, helper, table, uri, unfilteredQuery, signal) ?: return
+        } else {
+            readRowsFromCursor(cursor)
+        }
+        if (rows.isEmpty()) return
+        service.insertRecordAsync(
+            MediaProviderRecord(
+                0,
+                System.currentTimeMillis(),
+                chain.callingPackage,
+                table,
+                OP_QUERY,
+                rows.map { it.data },
+                rows.map { it.mimeType },
+                rows.map { row ->
+                    filterApplied && QueryFilter.rejectsSample(
+                        scopedTemplates, table, row.data, row.mimeType, row.mediaType,
+                    )
+                },
             )
-        ) {
-            service.insertRecordAsync(
-                MediaProviderRecord(
-                    0,
-                    System.currentTimeMillis(),
-                    chain.callingPackage,
-                    table,
-                    OP_QUERY,
-                    if (data.size < MAX_SIZE) data else data.subList(0, MAX_SIZE),
-                    mimeType,
-                    shouldIntercept
+        )
+    }
+
+    /** 未下推过滤（例如只有重定向规则）时，直接从结果游标取记录样本，读完把游标位置还原。 */
+    private fun readRowsFromCursor(cursor: Cursor): List<SampleRow> {
+        val dataColumn = cursor.getColumnIndex(FileColumns.DATA)
+        val mimeTypeColumn = cursor.getColumnIndex(FileColumns.MIME_TYPE)
+        val mediaTypeColumn = cursor.getColumnIndex(FileColumns.MEDIA_TYPE)
+        val rows = ArrayList<SampleRow>(minOf(cursor.count, MAX_SIZE))
+        val startPosition = cursor.position
+        try {
+            cursor.moveToPosition(-1)
+            while (rows.size < MAX_SIZE && cursor.moveToNext()) {
+                rows += SampleRow(
+                    data = if (dataColumn >= 0) cursor.getString(dataColumn).orEmpty() else "",
+                    mimeType = if (mimeTypeColumn >= 0) cursor.getString(mimeTypeColumn).orEmpty() else "",
+                    mediaType = if (mediaTypeColumn >= 0 && !cursor.isNull(mediaTypeColumn)) {
+                        cursor.getInt(mediaTypeColumn)
+                    } else {
+                        null
+                    },
                 )
+            }
+        } finally {
+            cursor.moveToPosition(startPosition)
+        }
+        return rows
+    }
+
+    /** 用未过滤的查询参数另取一份样本，供用量记录判断哪些行被拦截。 */
+    private fun querySampleRows(
+        thisObj: Any,
+        helper: Any?,
+        table: Int,
+        uri: Uri,
+        unfilteredQuery: Bundle,
+        signal: CancellationSignal?,
+    ): List<SampleRow>? {
+        val requestedLimit = unfilteredQuery
+            .getString(ContentResolver.QUERY_ARG_SQL_LIMIT)
+            ?.toIntOrNull()
+        val limit = minOf(requestedLimit?.takeIf { it > 0 } ?: MAX_SIZE, MAX_SIZE)
+        val sampleQuery = Bundle(unfilteredQuery)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // 从结果集开头采样，丢掉调用方的分页参数
+            sampleQuery.putString(ContentResolver.QUERY_ARG_SQL_LIMIT, limit.toString())
+            sampleQuery.remove(ContentResolver.QUERY_ARG_LIMIT)
+            sampleQuery.remove(ContentResolver.QUERY_ARG_OFFSET)
+        }
+        val qb = callGetQueryBuilder(
+            thisObj, TYPE_QUERY, table, uri, sampleQuery, Consumer<String> { },
+        ) ?: return null
+        val projection = buildList {
+            add(FileColumns.DATA)
+            add(FileColumns.MIME_TYPE)
+            if (QueryFilter.needsMediaTypeColumn(table)) add(FileColumns.MEDIA_TYPE)
+        }.toTypedArray()
+        val cursor = executeQuery(
+            qb, helper, table, uri, sampleQuery, projection, signal, limit.toString(),
+        ) ?: return null
+        return cursor.use { readRowsFromCursor(it) }
+    }
+
+    /** 执行 QueryBuilder.query；R 走 Bundle 重载，Q 走 9 参数重载。失败返回 null。 */
+    private fun executeQuery(
+        qb: Any,
+        helper: Any?,
+        table: Int,
+        uri: Uri,
+        query: Bundle,
+        projection: Array<String>?,
+        signal: CancellationSignal?,
+        limitOverride: String? = null,
+    ): Cursor? = try {
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                // 不能直接用 getDeclaredMethod 精确匹配参数类型，因为 QB 的 query 方法
+                // 参数类型在不同 Android 版本上可能不同（如 DatabaseHelper/SQLiteDatabase）。
+                // 用 findMethodsUp 按名查找 + 参数个数匹配，还原 XposedHelpers.callMethod 行为
+                val qbQuery = findMethodsUp(qb.javaClass, "query").firstOrNull { m ->
+                    m.parameterCount == 4
+                }
+                if (qbQuery == null) {
+                    L.e("QueryHooker", "qb.query(4 params) not found on ${qb.javaClass.name}")
+                    null
+                } else {
+                    qbQuery.isAccessible = true
+                    qbQuery.invoke(qb, helper, projection, query, signal) as Cursor
+                }
+            }
+
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> {
+                val selection = query.getString(ContentResolver.QUERY_ARG_SQL_SELECTION)
+                val selectionArgs =
+                    query.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)
+                val sortOrder =
+                    query.getString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER) ?: let {
+                        if (query.containsKey(ContentResolver.QUERY_ARG_SORT_COLUMNS)) {
+                            val createSqlSortClause = findMethodsUp(ContentResolver::class.java, "createSqlSortClause").firstOrNull { m ->
+                                m.parameterCount == 1
+                            }
+                            if (createSqlSortClause != null) {
+                                createSqlSortClause.isAccessible = true
+                                createSqlSortClause.invoke(null, query) as String?
+                            } else null
+                        } else {
+                            null
+                        }
+                    }
+                val groupBy = if (table == MediaTables.AUDIO_ARTISTS_ID_ALBUMS) "audio.album_id"
+                else null
+                val having = null
+                val limit = limitOverride ?: uri.getQueryParameter("limit")
+
+                val getWritableDb = findMethodsUp(helper?.javaClass ?: return null, "getWritableDatabase").firstOrNull()
+                val db = getWritableDb?.let { it.isAccessible = true; it.invoke(helper) }
+
+                val qbQuery = findMethodsUp(qb.javaClass, "query").firstOrNull { m ->
+                    m.parameterCount == 9
+                }
+                if (qbQuery == null) {
+                    L.e("QueryHooker", "qb.query(9 params) not found on ${qb.javaClass.name}")
+                    null
+                } else {
+                    qbQuery.isAccessible = true
+                    qbQuery.invoke(
+                        qb, db, projection, selection, selectionArgs, groupBy, having, sortOrder, limit, signal
+                    ) as Cursor
+                }
+            }
+
+            else -> null
+        }
+    } catch (t: Throwable) {
+        L.e("QueryHooker", "Error in qb.query: $t")
+        null
+    }
+
+    /** 把调用方提供的 query Bundle 规范化成 MediaProvider 期望的形式（R+）。 */
+    private fun resolveQueryArgs(
+        chain: XposedInterface.Chain,
+        query: Bundle,
+        honoredArgs: Consumer<String>,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val databaseUtilsClass = Class.forName(
+                "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
             )
+            val resolveQueryArgs = databaseUtilsClass.getDeclaredMethod(
+                "resolveQueryArgs", Bundle::class.java, Consumer::class.java,
+                Function::class.java
+            )
+            resolveQueryArgs.isAccessible = true
+            val thisObj = chain.thisObject ?: return
+            resolveQueryArgs.invoke(null, query, honoredArgs,
+                Function<String, String> { t ->
+                    val ensureCustomCollator = findMethodUp(thisObj.javaClass, "ensureCustomCollator", String::class.java)
+                        ?: return@Function t
+                    ensureCustomCollator.invoke(thisObj, t) as String
+                }
+            )
+        } catch (t: Throwable) {
+            L.e("QueryHooker", "Error in resolveQueryArgs: $t")
         }
     }
+
+    /** 老 targetSdk 应用可能提交「滥用型」sortOrder/limit/selection，按系统规则回收。 */
+    private fun recoverAbusiveQueryArgs(chain: XposedInterface.Chain, uri: Uri, query: Bundle) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val thisObj = chain.thisObject ?: return
+            val getTargetSdk = findMethodUp(thisObj.javaClass, "getCallingPackageTargetSdkVersion")
+            if (getTargetSdk == null) return
+            val targetSdkVersion = getTargetSdk.invoke(thisObj) as Int
+            val databaseUtilsClass = Class.forName(
+                "com.android.providers.media.util.DatabaseUtils", false, service.classLoader
+            )
+            if (targetSdkVersion < Build.VERSION_CODES.R) {
+                val recoverAbusiveSortOrder = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSortOrder", Bundle::class.java)
+                recoverAbusiveSortOrder.isAccessible = true
+                recoverAbusiveSortOrder.invoke(null, query)
+
+                val recoverAbusiveLimit = databaseUtilsClass.getDeclaredMethod("recoverAbusiveLimit", Uri::class.java, Bundle::class.java)
+                recoverAbusiveLimit.isAccessible = true
+                recoverAbusiveLimit.invoke(null, uri, query)
+            }
+            if (targetSdkVersion < Build.VERSION_CODES.Q) {
+                val recoverAbusiveSelection = databaseUtilsClass.getDeclaredMethod("recoverAbusiveSelection", Bundle::class.java)
+                recoverAbusiveSelection.isAccessible = true
+                recoverAbusiveSelection.invoke(null, query)
+            }
+        } catch (t: Throwable) {
+            dlog("Error in targetSdkVersion processing: $t")
+        }
+    }
+
+    private fun isUsageRecordEnabled(): Boolean =
+        service.rootSp.getBoolean(
+            service.resources.getString(R.string.usage_record_key), true
+        )
 
     private fun isClientQuery(callingPackage: String, uri: Uri): Boolean {
         val pkgMatch = callingPackage == BuildConfig.APPLICATION_ID
@@ -337,6 +445,12 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         val packageNames = queryArgs.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)
         return service.dao.loadForTimeMillis(start, end, table.map { it.toInt() }.toIntArray())
     }
+
+    private data class SampleRow(
+        val data: String,
+        val mimeType: String,
+        val mediaType: Int?,
+    )
 
     companion object {
         private const val INCLUDED_DEFAULT_DIRECTORIES = "android:included-default-directories"

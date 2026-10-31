@@ -1,0 +1,485 @@
+package me.gm.cleaner.plugin.model
+
+import me.gm.cleaner.plugin.xposed.util.FileUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 模板作用域 + 重定向规则的回归测试。
+ *
+ * 覆盖最近修复的语义：
+ * 1. 应用专属模板只对自己生效（修复重定向 / 只读规则的跨应用污染）；
+ * 2. apply_to_app 为空 / null 一律不生效（fail-closed）；
+ * 3. 传统全局（* + global_inject=true）对所有应用生效，被动全局（global_inject=false）
+ *    只对「自身有显式模板」的应用生效；
+ * 4. 重定向按目录边界匹配、最长前缀优先、嵌套幂等，且只使用调用方自己的模板；
+ * 5. 危险重定向规则（source 为 "/"、"?" 或 source == target）在解析时被丢弃。
+ *
+ * 全部走 String 重载（getFilteredTemplates(operation, pkg) / getApplicableTemplates(pkg)），
+ * 避免加载依赖 libxposed 的 hooker 类。
+ */
+class TemplatesTest {
+
+    /** 规则里的相对路径会被解析到外置存储根（单测环境退回默认根 /storage/emulated/0） */
+    private val root: String = FileUtils.externalStorageDirPath
+
+    private fun load(json: String) = Templates(json.trimIndent())
+
+    private val scopedRedirects = """
+        [
+          {
+            "template_name": "a-scope",
+            "hook_operation": ["query", "insert"],
+            "apply_to_app": ["com.app.a"],
+            "redirect_rules": [
+              {"source": "/DCIM", "target": "/Private"},
+              {"source": "/Movies", "target": "/Hidden"}
+            ]
+          },
+          {
+            "template_name": "b-scope",
+            "hook_operation": ["query"],
+            "apply_to_app": ["com.app.b"],
+            "redirect_rules": [{"source": "/DCIM", "target": "/PrivateB"}]
+          }
+        ]
+    """
+
+    // ---------------------------------------------------------------- 作用域
+
+    @Test
+    fun explicitTemplateOnlyAppliesToItsOwnPackage() {
+        val templates = load(
+            """
+            [
+              {"template_name": "photos", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]},
+              {"template_name": "saves", "hook_operation": ["insert"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        assertEquals(
+            listOf("photos"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        assertEquals(
+            listOf("saves"),
+            templates.getFilteredTemplates("insert", "com.app.a").map { it.templateName },
+        )
+        assertTrue(templates.getFilteredTemplates("query", "com.app.b").isEmpty())
+        assertEquals(
+            listOf("photos", "saves"),
+            templates.getApplicableTemplates("com.app.a").map { it.templateName },
+        )
+        assertTrue(templates.getApplicableTemplates("com.app.b").isEmpty())
+    }
+
+    @Test
+    fun traditionalGlobalTemplateAppliesToEveryPackage() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true, "permitted_media_types": [1]}
+            ]
+            """
+        )
+        for (pkg in listOf("com.app.a", "com.app.b", "")) {
+            assertEquals(
+                "传统全局模板应对包名 '$pkg' 生效",
+                listOf("global"),
+                templates.getFilteredTemplates("query", pkg).map { it.templateName },
+            )
+        }
+        assertEquals(
+            listOf("global"),
+            templates.getApplicableTemplates("com.app.a").map { it.templateName },
+        )
+        assertEquals(listOf("global"), templates.getApplicableTemplates("").map { it.templateName })
+    }
+
+    @Test
+    fun passiveGlobalTemplateRequiresAnExplicitTemplateForThePackage() {
+        val templates = load(
+            """
+            [
+              {"template_name": "passive", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": false, "permitted_media_types": [1]},
+              {"template_name": "own", "hook_operation": ["query"],
+               "apply_to_app": ["com.with.own"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        // 自身有显式模板的应用：显式模板在前，被动全局在后
+        assertEquals(
+            listOf("own", "passive"),
+            templates.getFilteredTemplates("query", "com.with.own").map { it.templateName },
+        )
+        assertEquals(
+            listOf("own", "passive"),
+            templates.getApplicableTemplates("com.with.own").map { it.templateName },
+        )
+        // 没有任何显式模板的应用：被动全局不生效
+        assertTrue(templates.getFilteredTemplates("query", "com.other").isEmpty())
+        assertTrue(templates.getApplicableTemplates("com.other").isEmpty())
+    }
+
+    @Test
+    fun unboundTemplatesNeverApply() {
+        val templates = load(
+            """
+            [
+              {"template_name": "no-apps", "hook_operation": ["query"],
+               "apply_to_app": [], "permitted_media_types": [1]},
+              {"template_name": "null-apps", "hook_operation": ["query"],
+               "permitted_media_types": [1]}
+            ]
+            """
+        )
+        for (pkg in listOf("com.app.a", "")) {
+            assertTrue(
+                "apply_to_app 为空的模板不应作用于 '$pkg'",
+                templates.getFilteredTemplates("query", pkg).isEmpty(),
+            )
+            assertTrue(
+                "apply_to_app 为空的模板不应作用于 '$pkg'",
+                templates.getApplicableTemplates(pkg).isEmpty(),
+            )
+        }
+        // 也不能通过 redirect / read_only 影响任何应用
+        assertEquals("$root/DCIM/a.jpg", templates.resolveRedirect("$root/DCIM/a.jpg", "com.app.a"))
+        assertFalse(templates.isReadOnlyPath("$root/DCIM/a.jpg", "com.app.a"))
+    }
+
+    @Test
+    fun emptyPackageNameOnlyReceivesTraditionalGlobalTemplates() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true, "permitted_media_types": [1]},
+              {"template_name": "passive", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": false, "permitted_media_types": [1]},
+              {"template_name": "explicit", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        assertEquals(
+            listOf("global"),
+            templates.getFilteredTemplates("query", "").map { it.templateName },
+        )
+        assertEquals(listOf("global"), templates.getApplicableTemplates("").map { it.templateName })
+    }
+
+    @Test
+    fun explicitTemplatesOutrankGlobalOnesRegardlessOfDeclarationOrder() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true, "permitted_media_types": [1]},
+              {"template_name": "explicit", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        assertEquals(
+            listOf("explicit", "global"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        assertEquals(
+            listOf("explicit", "global"),
+            templates.getApplicableTemplates("com.app.a").map { it.templateName },
+        )
+        assertEquals(
+            listOf("global"),
+            templates.getFilteredTemplates("query", "com.app.b").map { it.templateName },
+        )
+    }
+
+    @Test
+    fun rulelessTemplatesAreNotReturnedByOperationFilter() {
+        val templates = load(
+            """
+            [
+              {"template_name": "empty", "hook_operation": ["query"], "apply_to_app": ["com.app.a"]}
+            ]
+            """
+        )
+        assertTrue(templates.getFilteredTemplates("query", "com.app.a").isEmpty())
+    }
+
+    @Test
+    fun cacheIsScopedPerPackageAndOperation() {
+        val templates = load(
+            """
+            [
+              {"template_name": "photos", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        assertEquals(
+            listOf("photos"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        // 同一实例、不同包名 / 操作不能命中彼此的缓存
+        assertTrue(templates.getFilteredTemplates("query", "com.app.b").isEmpty())
+        assertTrue(templates.getFilteredTemplates("insert", "com.app.a").isEmpty())
+        assertTrue(templates.getApplicableTemplates("com.app.b").isEmpty())
+        templates.clearCache()
+        assertEquals(
+            listOf("photos"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        assertTrue(templates.getFilteredTemplates("query", "com.app.b").isEmpty())
+    }
+
+    // ---------------------------------------------------------------- 重定向
+
+    @Test
+    fun redirectRulesAreScopedToTheCallingPackage() {
+        val templates = load(scopedRedirects)
+        assertEquals(
+            "$root/Private/photo.jpg",
+            templates.resolveRedirect("$root/DCIM/photo.jpg", "com.app.a"),
+        )
+        assertEquals(
+            "$root/PrivateB/photo.jpg",
+            templates.resolveRedirect("$root/DCIM/photo.jpg", "com.app.b"),
+        )
+        // 没有模板的应用 / 无法确定调用方：规则不生效
+        assertEquals(
+            "$root/DCIM/photo.jpg",
+            templates.resolveRedirect("$root/DCIM/photo.jpg", "com.app.c"),
+        )
+        assertEquals("$root/DCIM/photo.jpg", templates.resolveRedirect("$root/DCIM/photo.jpg"))
+        // A 的 /Movies 规则不能作用到 B
+        assertEquals(
+            "$root/Movies/a.mp4",
+            templates.resolveRedirect("$root/Movies/a.mp4", "com.app.b"),
+        )
+        // 反向重定向同样按应用隔离
+        assertEquals(
+            "$root/DCIM/photo.jpg",
+            templates.reverseRedirect("$root/Private/photo.jpg", "com.app.a"),
+        )
+        assertEquals(
+            "$root/Private/photo.jpg",
+            templates.reverseRedirect("$root/Private/photo.jpg", "com.app.b"),
+        )
+        assertEquals(
+            "$root/DCIM/photo.jpg",
+            templates.reverseRedirect("$root/PrivateB/photo.jpg", "com.app.b"),
+        )
+    }
+
+    @Test
+    fun redirectOnlyMatchesWholeDirectorySegments() {
+        val templates = load(scopedRedirects)
+        // /DCIM 不能误伤 /DCIM2
+        assertEquals(
+            "$root/DCIM2/photo.jpg",
+            templates.resolveRedirect("$root/DCIM2/photo.jpg", "com.app.a"),
+        )
+        assertEquals("$root/Private", templates.resolveRedirect("$root/DCIM", "com.app.a"))
+        // 大小写不敏感，与 FileUtils.contains 保持一致
+        assertEquals(
+            "$root/Private/photo.jpg",
+            templates.resolveRedirect("$root/dcim/photo.jpg", "com.app.a"),
+        )
+        // 反向匹配同样要求目录边界
+        assertEquals(
+            "$root/PrivateB/photo.jpg",
+            templates.reverseRedirect("$root/PrivateB/photo.jpg", "com.app.a"),
+        )
+    }
+
+    @Test
+    fun redirectRuleTrailingSlashesAreNormalized() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [{"source": "/DCIM/", "target": "/Private/"}]}
+            ]
+            """
+        )
+        assertEquals("$root/Private/photo.jpg", templates.resolveRedirect("$root/DCIM/photo.jpg"))
+        assertEquals("$root/Private", templates.resolveRedirect("$root/DCIM"))
+        assertEquals("$root/DCIM/photo.jpg", templates.reverseRedirect("$root/Private/photo.jpg"))
+    }
+
+    @Test
+    fun longestPrefixRuleWinsRegardlessOfDeclarationOrder() {
+        val broadFirst = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [
+                 {"source": "/DCIM", "target": "/Backup"},
+                 {"source": "/DCIM/Private", "target": "/Secret"}
+               ]}
+            ]
+            """
+        )
+        val narrowFirst = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [
+                 {"source": "/DCIM/Private", "target": "/Secret"},
+                 {"source": "/DCIM", "target": "/Backup"}
+               ]}
+            ]
+            """
+        )
+        for (templates in listOf(broadFirst, narrowFirst)) {
+            assertEquals(
+                "$root/Secret/x.jpg",
+                templates.resolveRedirect("$root/DCIM/Private/x.jpg"),
+            )
+            assertEquals("$root/Backup/x.jpg", templates.resolveRedirect("$root/DCIM/x.jpg"))
+        }
+    }
+
+    @Test
+    fun nestedRedirectIsIdempotent() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [{"source": "/DCIM", "target": "/DCIM/Backup"}]}
+            ]
+            """
+        )
+        assertEquals("$root/DCIM/Backup/a.jpg", templates.resolveRedirect("$root/DCIM/a.jpg"))
+        // 已经落在 target 里的路径不能被再次改写
+        assertEquals(
+            "$root/DCIM/Backup/a.jpg",
+            templates.resolveRedirect("$root/DCIM/Backup/a.jpg"),
+        )
+        assertEquals("$root/DCIM/Backup", templates.resolveRedirect("$root/DCIM/Backup"))
+    }
+
+    @Test
+    fun sanitizeDropsRedirectRulesThatWouldEscapeTheStorageRoot() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [
+                 {"source": "/", "target": "/Hidden"},
+                 {"source": "?", "target": "/Hidden2"},
+                 {"source": "/DCIM", "target": "/DCIM"},
+                 {"source": "", "target": "/Hidden3"},
+                 {"source": "/Movies", "target": "/Hidden"}
+               ]}
+            ]
+            """
+        )
+        val rules = templates.values.single().redirectRules
+        assertEquals(listOf("/Movies"), rules?.map { it.source })
+        // 整盘重定向已被丢弃：存储根下的路径不会被搬走
+        assertEquals("$root/Anything/x", templates.resolveRedirect("$root/Anything/x"))
+        assertEquals("$root/DCIM/a.jpg", templates.resolveRedirect("$root/DCIM/a.jpg"))
+        // 唯一合法的规则仍然生效
+        assertEquals("$root/Hidden/a.mp4", templates.resolveRedirect("$root/Movies/a.mp4"))
+    }
+
+    @Test
+    fun sanitizeClearsRedirectRulesWhenEveryRuleIsInvalid() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "redirect_rules": [{"source": "/", "target": "/Hidden"}]}
+            ]
+            """
+        )
+        assertNull(templates.values.single().redirectRules)
+    }
+
+    // ---------------------------------------------------------- 只读路径
+
+    @Test
+    fun readOnlyPathsProtectBothRedirectDirections() {
+        val templates = load(
+            """
+            [
+              {"template_name": "guard", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"],
+               "read_only_path": ["/DCIM"],
+               "redirect_rules": [{"source": "/DCIM", "target": "/Hidden"}]}
+            ]
+            """
+        )
+        assertTrue(templates.isReadOnlyPath("$root/DCIM/x.jpg", "com.app.a"))
+        // 重定向后的 target 路径同样受保护
+        assertTrue(templates.isReadOnlyPath("$root/Hidden/x.jpg", "com.app.a"))
+        assertFalse(templates.isReadOnlyPath("$root/Hidden/x.jpg", "com.app.b"))
+        assertFalse(templates.isReadOnlyPath("$root/Pictures/x.jpg", "com.app.a"))
+        // 目录边界：/DCIM 不覆盖 /DCIM2
+        assertFalse(templates.isReadOnlyPath("$root/DCIM2/x.jpg", "com.app.a"))
+        assertFalse(templates.isReadOnlyPath("", "com.app.a"))
+    }
+
+    @Test
+    fun globalReadOnlyPathsApplyToEveryPackage() {
+        val templates = load(
+            """
+            [
+              {"template_name": "global-guard", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": true,
+               "read_only_path": ["/Android/data"]}
+            ]
+            """
+        )
+        assertTrue(
+            templates.isReadOnlyPath("$root/Android/data/com.foo/files/a.txt", "com.app.z"),
+        )
+        assertTrue(templates.isReadOnlyPath("$root/Android/data/com.foo/files/a.txt"))
+        assertFalse(templates.isReadOnlyPath("$root/DCIM/a.txt", "com.app.z"))
+    }
+
+    // ---------------------------------------------------------- 文档校验
+
+    @Test
+    fun invalidDocumentsAreRejected() {
+        // 模板名重复
+        assertThrows(IllegalArgumentException::class.java) {
+            load(
+                """
+                [
+                  {"template_name": "same", "hook_operation": ["query"]},
+                  {"template_name": "same", "hook_operation": ["insert"]}
+                ]
+                """
+            )
+        }
+        // 不支持的操作类型
+        assertThrows(IllegalArgumentException::class.java) {
+            load("""[{"template_name": "bad", "hook_operation": ["delete"]}]""")
+        }
+        // 空包名
+        assertThrows(IllegalArgumentException::class.java) {
+            load("""[{"template_name": "blank", "hook_operation": ["query"], "apply_to_app": [""]}]""")
+        }
+        // 不是 JSON 数组
+        assertThrows(RuntimeException::class.java) {
+            load("""{"template_name": "object"}""")
+        }
+    }
+}

@@ -28,7 +28,22 @@ object FileUtils {
         child.equals(parent, true) || parent.equals(File.separator, true) ||
                 child.startsWith(parent + File.separator, true)
 
-    val externalStorageDirPath: String = Environment.getExternalStorageDirectory().path
+    /**
+     * 规范化路径：去掉 "." / ".." / 重复分隔符与结尾分隔符。
+     * 与上游 e8d527a 的实现保持一致，供规则匹配（QueryFilter 等）复用。
+     */
+    internal fun normalizePath(path: String): String {
+        val normalized = File(path).normalize().path
+        return normalized.trimEnd(File.separatorChar).ifEmpty { File.separator }
+    }
+
+    /** 单元测试环境下 Environment 返回 null，退回到默认用户存储根，避免类初始化崩溃 */
+    val externalStorageDirPath: String by lazy {
+        @Suppress("SENSELESS_COMPARISON")
+        Environment.getExternalStorageDirectory()?.path ?: DEFAULT_EXTERNAL_STORAGE
+    }
+
+    private const val DEFAULT_EXTERNAL_STORAGE = "/storage/emulated/0"
     val androidDir: File = File(externalStorageDirPath, "Android")
     val standardDirs: Array<String>
         @Suppress("UNCHECKED_CAST")

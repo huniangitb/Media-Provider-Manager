@@ -143,7 +143,7 @@ class ManagerService : IManagerService.Stub() {
         RemoteConfigLogBuffer.log("=== initRemoteConfig ===")
         val remoteFile = File(context.filesDir, "rule_remote")
         RemoteConfigLogBuffer.log("Remote config file: ${remoteFile.absolutePath}")
-        remoteSp = JsonFileSpImpl(remoteFile).also { sp ->
+        remoteSp = RemoteTemplatesFileSp(remoteFile).also { sp ->
             sp.read()
             RemoteConfigLogBuffer.log("remoteSp initialized, size=${sp.file.length()}")
         }
@@ -154,17 +154,35 @@ class ManagerService : IManagerService.Stub() {
 
         RemoteConfigLogBuffer.log("RemoteConfig initialized, cached templates: ${fetcher.cachedTemplates.size}")
 
+        // 后台重试 / 缓存恢复 / 损坏清理都会改动 cachedTemplates，
+        // 统一回调重建 hook 侧模板，避免「UI 显示新规则、hook 仍用旧规则」
+        fetcher.onTemplatesChanged = { refreshTemplates() }
+
         // 初始合并：让 hookers 能看到已缓存的远程模板（包含空清空场景）
-        ruleSp.templates = Templates(ruleSp.read(), remoteValues = fetcher.cachedTemplates)
+        refreshTemplates()
 
         // 启动订阅（JNI 可用时自动启用，免手动拉取）
         configSubscriptionManager = ConfigSubscriptionManager(remoteFile) {
-            ruleSp.templates.clearCache()
             remoteSp?.invalidateCache()
             // 订阅更新时同步远程模板到 ruleSp.templates，供 hookers 使用
-            ruleSp.templates = Templates(ruleSp.read(),
-                remoteValues = ConfigSubscriptionManager.cachedTemplates)
+            refreshTemplates()
         }.also { it.start() }
+    }
+
+    /**
+     * 用「本地 + 最新远程模板」重建 hook 侧使用的 [Templates] 实例。
+     *
+     * 这是模板热更新的唯一入口：本地写入、手动拉取、订阅推送、后台重试
+     * 成功/失败、缓存恢复与损坏清理都走这里，保证 UI 与 hook 看到的规则一致。
+     * 重建（而不是 clearCache）可以保证正在执行的拦截拿到的是同一份快照。
+     */
+    private fun refreshTemplates() {
+        val remoteValues = if (configSubscriptionManager?.isSubscribed == true) {
+            ConfigSubscriptionManager.cachedTemplates
+        } else {
+            remoteConfigFetcher?.cachedTemplates ?: ConfigSubscriptionManager.cachedTemplates
+        }
+        ruleSp.templates = Templates(ruleSp.read(), remoteValues = remoteValues)
     }
 
     /**
@@ -438,12 +456,7 @@ class ManagerService : IManagerService.Stub() {
                 } else what
                 ruleSp.write(filtered)
                 // 本地写入后重建 ruleSp.templates，保留远程合并
-                ruleSp.templates = Templates(ruleSp.read(),
-                    remoteValues = if (configSubscriptionManager?.isSubscribed == true)
-                        ConfigSubscriptionManager.cachedTemplates
-                    else
-                        remoteConfigFetcher?.cachedTemplates
-                            ?: ConfigSubscriptionManager.cachedTemplates)
+                refreshTemplates()
             }
             SpIdentifiers.REMOTE_PREFERENCES -> {
                 // 远程配置只读，静默忽略写入
@@ -489,12 +502,10 @@ class ManagerService : IManagerService.Stub() {
                 "lastPull=${fetcher.lastPullTimestamp}, error=${fetcher.lastError}")
         val success = fetcher.pull()
         if (success) {
-            // 拉取后使 ruleSp 的 Templates 缓存失效，下次查询重新 merge
-            RemoteConfigLogBuffer.log("Pull succeeded, clearing Template cache for re-merge")
-            ruleSp.templates.clearCache()
+            // 拉取成功后重建合并视图（fetcher 回调也会触发一次，这里保证手动路径一定刷新）
+            RemoteConfigLogBuffer.log("Pull succeeded, refreshing merged templates")
             remoteSp?.invalidateCache()
-            ruleSp.templates = Templates(ruleSp.read(),
-                remoteValues = fetcher.cachedTemplates)
+            refreshTemplates()
             RemoteConfigLogBuffer.log("Merged config will include ${fetcher.cachedTemplates.size} remote templates")
         } else {
             RemoteConfigLogBuffer.log("Pull failed, retry scheduled automatically")
@@ -653,5 +664,19 @@ class ManagerService : IManagerService.Stub() {
         private const val CLEAR_TIMEOUT_SECONDS = 5L
         private const val PRUNE_INTERVAL_MS = 6L * 60L * 60L * 1000L
         private const val RECORD_RETENTION_MS = 90L * 24L * 60L * 60L * 1000L
+    }
+}
+
+/**
+ * 远程配置缓存文件（rule_remote）。
+ *
+ * 文件内容是模板 JSON **数组**（形如 [{...}, {...}]），而 [JsonFileSpImpl] 默认用
+ * JSONObject(what) 校验，写入数组必抛 JSONException —— 结果是远程配置既落不了盘、
+ * 也无法在损坏时清空。这里改成按数组校验，并允许写入空内容（清空缓存）。
+ */
+private class RemoteTemplatesFileSp(src: File) : JsonFileSpImpl(src) {
+    override fun validateContent(what: String) {
+        if (what.isBlank()) return
+        JSONArray(what)
     }
 }

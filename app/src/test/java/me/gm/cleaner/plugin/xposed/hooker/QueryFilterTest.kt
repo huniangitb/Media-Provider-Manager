@@ -1,0 +1,410 @@
+package me.gm.cleaner.plugin.xposed.hooker
+
+import me.gm.cleaner.plugin.model.Template
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * QueryFilter 的单测：把模板语义编译成 SQL 条件，必须与 Templates.applyTemplates 一致。
+ *
+ * 规则路径会按存储根补全（单测里 Environment 返回 null，退回 /storage/emulated/0）。
+ */
+class QueryFilterTest {
+
+    @Test
+    fun sandboxWithoutAllowPathsRejectsEverything() {
+        val filter = QueryFilter.build(listOf(template(enableSandbox = true)), MediaTables.FILES)!!
+
+        assertEquals("0", filter.clause)
+        assertTrue(filter.arguments.isEmpty())
+        assertFalse(filter.filtersMediaTypes)
+    }
+
+    @Test
+    fun sandboxOnlyKeepsTheAllowPaths() {
+        val filter = QueryFilter.build(
+            listOf(template(enableSandbox = true, allowPaths = listOf("/storage/emulated/0/Public"))),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals(
+            listOf("/storage/emulated/0/Public", "/storage/emulated/0/Public/%"),
+            filter.arguments,
+        )
+        assertTrue(filter.clause.contains("_data IS NOT NULL"))
+        assertTrue(filter.clause.contains("LOWER(_data) = LOWER(?)"))
+        assertFalse(filter.filtersMediaTypes)
+    }
+
+    @Test
+    fun allowPathsWinOverEveryRejectionRule() {
+        val filter = QueryFilter.build(
+            listOf(
+                template(
+                    permittedMediaTypes = listOf(1),
+                    filterPath = listOf("/storage/emulated/0/Private"),
+                    allowPaths = listOf("/storage/emulated/0/Public"),
+                ),
+            ),
+            MediaTables.FILES,
+        )!!
+
+        // 放行条件在前（参数顺序必须与子句顺序一致）
+        assertTrue(filter.clause.startsWith("((_data IS NOT NULL"))
+        assertTrue(filter.clause.contains(") OR ("))
+        assertTrue(filter.clause.contains("media_type IN (?)"))
+        assertTrue(filter.clause.contains("NOT LIKE"))
+        assertEquals(
+            listOf(
+                "/storage/emulated/0/Public",
+                "/storage/emulated/0/Public/%",
+                "1",
+                "/storage/emulated/0/Private",
+                "/storage/emulated/0/Private/%",
+            ),
+            filter.arguments,
+        )
+    }
+
+    @Test
+    fun pathRulesMatchOnlyTheDirectoryAndItsChildren() {
+        val filter = QueryFilter.build(
+            listOf(template(filterPath = listOf("/storage/emulated/0/Pictures/Private/"))),
+            MediaTables.IMAGES_MEDIA,
+        )!!
+
+        assertTrue(filter.clause.contains("LOWER(_data) != LOWER(?)"))
+        assertTrue(filter.clause.contains("LOWER(_data) NOT LIKE LOWER(?)"))
+        assertEquals(
+            listOf(
+                "/storage/emulated/0/Pictures/Private",
+                "/storage/emulated/0/Pictures/Private/%",
+            ),
+            filter.arguments,
+        )
+    }
+
+    @Test
+    fun pathRulesEscapeSqlLikeWildcards() {
+        val filter = QueryFilter.build(
+            listOf(template(filterPath = listOf("/storage/emulated/0/Pictures/100%_Private"))),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals(
+            "/storage/emulated/0/Pictures/100\\%\\_Private/%",
+            filter.arguments.last(),
+        )
+    }
+
+    @Test
+    fun relativeRulePathsResolveAgainstTheStorageRoot() {
+        val filter = QueryFilter.build(
+            listOf(template(filterPath = listOf("/DCIM/Private", "?/Pictures/Private"))),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals(
+            listOf(
+                "/storage/emulated/0/DCIM/Private",
+                "/storage/emulated/0/DCIM/Private/%",
+                "/storage/emulated/0/Pictures/Private",
+                "/storage/emulated/0/Pictures/Private/%",
+            ),
+            filter.arguments,
+        )
+    }
+
+    @Test
+    fun permittedTypesUseTheMediaTypeColumn() {
+        val filter = QueryFilter.build(
+            listOf(template(permittedMediaTypes = listOf(3, 1))),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals("(media_type IN (?, ?))", filter.clause)
+        assertEquals(listOf("1", "3"), filter.arguments)
+        assertTrue(filter.filtersMediaTypes)
+    }
+
+    @Test
+    fun allPermittedTypesAddNoRestriction() {
+        val filter = QueryFilter.build(
+            listOf(
+                template(
+                    permittedMediaTypes = (0..6).toList(),
+                    filterPath = listOf("/storage/emulated/0/Pictures/Private"),
+                ),
+            ),
+            MediaTables.FILES,
+        )!!
+
+        assertFalse(filter.clause.contains("media_type"))
+        assertEquals(2, filter.arguments.size)
+        assertTrue(filter.filtersMediaTypes)
+    }
+
+    @Test
+    fun collectionTablesUseTheirFixedMediaType() {
+        assertNull(
+            QueryFilter.build(
+                listOf(template(permittedMediaTypes = listOf(1))),
+                MediaTables.IMAGES_MEDIA,
+            ),
+        )
+        assertEquals(
+            "0",
+            QueryFilter.build(
+                listOf(template(permittedMediaTypes = listOf(3))),
+                MediaTables.IMAGES_MEDIA,
+            )!!.clause,
+        )
+    }
+
+    @Test
+    fun unsupportedMediaTypeChecksKeepPathFilteringWithoutInvalidSql() {
+        val partialFilter = QueryFilter.build(
+            listOf(
+                template(
+                    permittedMediaTypes = listOf(1),
+                    filterPath = listOf("/storage/emulated/0/Download/Private"),
+                ),
+            ),
+            MediaTables.DOWNLOADS,
+        )!!
+        assertFalse(partialFilter.clause.contains("media_type"))
+        assertFalse(partialFilter.filtersMediaTypes)
+
+        val pathOnly = QueryFilter.build(
+            listOf(
+                template(
+                    permittedMediaTypes = (0..6).toList(),
+                    filterPath = listOf("/storage/emulated/0/Download/Private"),
+                ),
+            ),
+            MediaTables.DOWNLOADS,
+        )!!
+        assertFalse(pathOnly.clause.contains("media_type"))
+        assertTrue(pathOnly.filtersMediaTypes)
+
+        assertNull(
+            QueryFilter.build(
+                listOf(template(permittedMediaTypes = listOf(1))),
+                MediaTables.DOWNLOADS,
+            ),
+        )
+    }
+
+    @Test
+    fun aggregateTablesOnlyEnforceSandbox() {
+        // 没有 _data / media_type 可用的元数据表：不能拼出会抛异常的 SQL
+        assertNull(
+            QueryFilter.build(
+                listOf(template(filterPath = listOf("/storage/emulated/0/Private"))),
+                MediaTables.AUDIO_ARTISTS,
+            ),
+        )
+        assertEquals(
+            "0",
+            QueryFilter.build(
+                listOf(template(enableSandbox = true)),
+                MediaTables.AUDIO_ARTISTS,
+            )!!.clause,
+        )
+    }
+
+    @Test
+    fun globalSandboxIsOverriddenByAnExplicitTemplate() {
+        val globalSandbox = template(enableSandbox = true, applyToApp = listOf("*"))
+        val explicit = template(permittedMediaTypes = listOf(1))
+
+        val filter = QueryFilter.build(listOf(globalSandbox, explicit), MediaTables.FILES)!!
+
+        assertEquals("(media_type IN (?))", filter.clause)
+        assertEquals(listOf("1"), filter.arguments)
+    }
+
+    @Test
+    fun everyTemplatesRestrictionMustPass() {
+        // 与上游的「并集」不同：我们的 applyTemplates 是「任一模板拒绝即拦截」，
+        // 所以多个模板的 permittedMediaTypes 是 AND（交集）关系，这里刻意保持与之一致。
+        val filter = QueryFilter.build(
+            listOf(
+                template(permittedMediaTypes = listOf(1)),
+                template(permittedMediaTypes = listOf(3)),
+            ),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals("(media_type IN (?)) AND (media_type IN (?))", filter.clause)
+        assertEquals(listOf("1", "3"), filter.arguments)
+    }
+
+    @Test
+    fun templatesWithoutRejectingRulesProduceNoFilter() {
+        assertNull(
+            QueryFilter.build(
+                listOf(template(allowPaths = listOf("/storage/emulated/0/Public"))),
+                MediaTables.FILES,
+            ),
+        )
+        assertNull(QueryFilter.build(listOf(template()), MediaTables.FILES))
+        assertNull(QueryFilter.build(emptyList(), MediaTables.FILES))
+    }
+
+    @Test
+    fun needsMediaTypeColumnFollowsTheTableCapabilities() {
+        assertTrue(QueryFilter.needsMediaTypeColumn(MediaTables.FILES))
+        assertFalse(QueryFilter.needsMediaTypeColumn(MediaTables.IMAGES_MEDIA))
+        assertFalse(QueryFilter.needsMediaTypeColumn(MediaTables.DOWNLOADS))
+    }
+
+    @Test
+    fun mergesWithCallerSelectionWithoutChangingArgumentOrder() {
+        val merged = QueryFilter.merge(
+            "owner_package_name = ?",
+            arrayOf("com.example.owner"),
+            SqlSelection("_data != ?", listOf("/private/file.jpg")),
+        )
+
+        assertEquals("(owner_package_name = ?) AND (_data != ?)", merged.clause)
+        assertEquals(
+            listOf("com.example.owner", "/private/file.jpg"),
+            merged.arguments,
+        )
+    }
+
+    @Test
+    fun rejectsSampleMirrorsThePushedDownFilter() {
+        val sandbox = template(enableSandbox = true)
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(sandbox), MediaTables.FILES, "/storage/emulated/0/a.jpg", "image/jpeg", 1,
+            ),
+        )
+
+        val sandboxWithAllow = template(
+            enableSandbox = true,
+            allowPaths = listOf("/storage/emulated/0/Public"),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(sandboxWithAllow), MediaTables.FILES,
+                "/storage/emulated/0/Public/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(sandboxWithAllow), MediaTables.FILES,
+                "/storage/emulated/0/Private/a.jpg", "image/jpeg", 1,
+            ),
+        )
+
+        val imagesOnly = template(permittedMediaTypes = listOf(1))
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(imagesOnly), MediaTables.FILES, "/storage/emulated/0/a.mp4", "video/mp4", 3,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(imagesOnly), MediaTables.FILES, "/storage/emulated/0/a.jpg", "image/jpeg", 1,
+            ),
+        )
+
+        // 固定媒体类型的表：模板不允许该类型 → 全拒
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(template(permittedMediaTypes = listOf(2))), MediaTables.IMAGES_MEDIA,
+                "/storage/emulated/0/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        // DOWNLOADS 的媒体类型没法用 SQL 表达，样本也不按类型判定
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(template(permittedMediaTypes = listOf(1))), MediaTables.DOWNLOADS,
+                "/storage/emulated/0/a.mp4", "video/mp4", 3,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsSampleHonoursAllowPathsBeforePathRules() {
+        val rule = template(
+            filterPath = listOf("/storage/emulated/0/Private"),
+            allowPaths = listOf("/storage/emulated/0/Private/Public"),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(rule), MediaTables.FILES,
+                "/storage/emulated/0/Private/Public/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(rule), MediaTables.FILES,
+                "/storage/emulated/0/Private/a.jpg", "image/jpeg", 1,
+            ),
+        )
+    }
+
+    @Test
+    fun rejectsSampleUsesDirectoryBoundariesAndAsciiCaseFolding() {
+        val rule = template(filterPath = listOf("/storage/emulated/0/Private"))
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(rule), MediaTables.FILES,
+                "/storage/emulated/0/private/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(rule), MediaTables.FILES,
+                "/storage/emulated/0/Private2/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        // SQLite 的 LOWER 只折叠 ASCII，样本必须与 SQL 一致
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(template(filterPath = listOf("/storage/emulated/0/Ä"))), MediaTables.FILES,
+                "/storage/emulated/0/ä/a.jpg", "image/jpeg", 1,
+            ),
+        )
+    }
+
+    @Test
+    fun sandboxIsOverriddenOnlyByExplicitTemplates() {
+        assertTrue(
+            QueryFilter.isSandboxEffective(
+                listOf(template(enableSandbox = true, applyToApp = listOf("*"))),
+            ),
+        )
+        assertFalse(
+            QueryFilter.isSandboxEffective(
+                listOf(
+                    template(enableSandbox = true, applyToApp = listOf("*")),
+                    template(permittedMediaTypes = listOf(1)),
+                ),
+            ),
+        )
+    }
+
+    private fun template(
+        permittedMediaTypes: List<Int>? = null,
+        filterPath: List<String>? = null,
+        allowPaths: List<String>? = null,
+        enableSandbox: Boolean = false,
+        applyToApp: List<String> = listOf("com.example.app"),
+    ) = Template(
+        templateName = "test",
+        hookOperation = listOf("query"),
+        applyToApp = applyToApp,
+        permittedMediaTypes = permittedMediaTypes,
+        filterPath = filterPath,
+        enableSandbox = enableSandbox,
+        allowPaths = allowPaths,
+    )
+}

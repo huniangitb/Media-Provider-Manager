@@ -45,6 +45,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-build-
 
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
       - name: Build APK
         run: ./gradlew assembleRelease --stacktrace
 
