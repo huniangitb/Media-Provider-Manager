@@ -88,8 +88,12 @@ class ScanQueryClient(
      * 调用方必须退回本地规则翻译；返回 `busy=true` 的结果同样应当降级。
      *
      * 缓存命中的结果不受熔断影响：那是**已经拿到的答案**，用它比降级更准。
+     *
+     * @param timeoutMs 超时预算。默认 [TIMEOUT_MS]（2ms）是给 MediaProvider **binder 线程**
+     *   用的硬红线；模块自己的补扫线程不受那条红线约束，可以给宽一点（首次查询含建连，
+     *   2ms 太紧会把「能翻译」误判成「问不到」）。
      */
-    fun query(spath: String, uid: Int): FuseQueryResult? {
+    fun query(spath: String, uid: Int, timeoutMs: Int = this.timeoutMs): FuseQueryResult? {
         cache.get(spath, uid)?.let { cached ->
             cacheHitCount++
             return cached

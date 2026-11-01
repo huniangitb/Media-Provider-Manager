@@ -98,6 +98,18 @@ class ScanDebouncerTest {
     }
 
     @Test
+    fun `parent scan intent wins when the same path is queued twice`() {
+        debouncer.offer(request("/a/1.jpg"), 0L)
+        debouncer.offer(
+            ScanDebouncer.Request("/a/1.jpg", 10086, "com.foo", scanParent = true),
+            100L,
+        )
+        val batch = debouncer.pollDue(2_100L)!!
+        assertEquals(1, batch.requests.size)
+        assertTrue(batch.requests[0].scanParent)
+    }
+
+    @Test
     fun `same path written twice keeps one request`() {
         debouncer.offer(request("/a/1.jpg", uid = 1), 0L)
         debouncer.offer(request("/a/1.jpg", uid = 2), 100L)

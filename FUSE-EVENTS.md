@@ -136,6 +136,19 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 5. kill fuse_daemon：MPM 不崩溃、不刷日志、自动重连；熔断打开后扫描延迟回到无 hook 水平且设置页可见「已降级」；
 6. 工作资料（user 10）中的应用保存图片：相册在**对应用户**下 2 秒内出现，且不落到 user 0（`spath` 绝对入参的直接验收）。
 
+**2026-11-01 真机验收（OPD2404 / Android 16 / Fuse-Proxy P1 + MPM beta12）**
+
+| # | 结论 | 证据 |
+|---|---|---|
+| 1 | ⚠️ 按语义改写后通过 | RO 目录内写入被 daemon 拒绝（注入应用命名空间写 `/storage/emulated/0/DCIM/ROTest/ro_ghost.jpg` → exit=1），媒体库无对应行；RO 下「保存」本身不会发生，原表述按「写入被拒 + 无幽灵行」验收。root 直接写会绕过 RO（已知限制）。 |
+| 2 | ✅ | 写 `/Pictures/p4_ghost_1.jpg` → 实际落 `/DCIM/P4Test` → 2~3s 入库，日志 `scan(query_redirect)`，`_data LIKE '%p4_ghost_1%'` 计数 = 1 |
+| 3 | ✅ | `p4_ghost_1 → p4_ghost_3` 改名后日志 `scan parent(rename): .../DCIM/P4Test`，旧行消失、新行入库；`busy=1` 与 `ok=0` 在 `ScanQuery` 日志 reason 中可区分 |
+| 4 | ✅ | 关闭「改写媒体扫描路径」「事件补扫」并重启 MediaProvider：sys.log 不再出现新的「事件订阅已登记」，写文件不产生任何补扫日志；20 次 query 的 MediaProvider CPU = 6 ticks，与开启时相同 |
+| 5 | ✅ | `kill -9 fuse_daemon`：MediaProvider 进程不变、无 FATAL、无刷屏，daemon 重启后自动重新登记订阅；短暂冻结 daemon 触发熔断 → 日志 `ScanQuery: channel unavailable (timeout) 5x, degrading to local rules for 30000ms`，设置页「FUSE 查询通道」显示「已降级（20 秒）」，冷却后恢复「可用」 |
+| 6 | N/A | 本机 `pm list users` 只有 user 0（无工作资料） |
+
+**验收中发现的环境问题（Fuse-Proxy，非 MPM）**：daemon 崩溃恢复后，**已经在运行**的被注入应用其 `/storage/emulated` 没有重新 bind 到 `/mnt/nsp_global`（injector 仍打印「FUSE 崩溃恢复重挂完成」），表现为该应用写入不再重定向、也不产生 FUSE 事件；重启该应用进程即恢复。需在 injector 恢复路径里对已运行目标重新执行绑定。
+
 ---
 
 ## 7. 里程碑（v3 修正依赖关系）
@@ -147,7 +160,7 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 | P1 ✅ | nsp_fs_events + nsp_fs_query + write_done/write_denied（默认 OFF） | — | Fuse-Proxy（已落地） |
 | P2b ✅ | QUERY 翻译接入（2ms 超时 + 熔断 + 降级；native 每线程连接/退避重连/`MSG_NOSIGNAL`） | P1 | MPM（已实现并真机验证） |
 | P3 ✅ | 事件订阅 + 按目录去抖（2s）+ 全局限速（≤4 次/秒）+ `write_denied` 记录 + `rename` 源目录清理 + QUERY 结果缓存 | P1 | MPM（已实现并真机验证） |
-| P4 | 真机验收（§6 全部） | P2a/P2b/P3 | 双方 |
+| **P4** ✅ | 真机验收（§6 全部；#1 按语义改写为「写入被拒 + 无幽灵行」，#6 本机无工作资料） | P2a/P2b/P3 | 双方（2026-11-01 OPD2404 验收） |
 
 > v2 曾写「P2 可独立先上线」——不成立：QUERY 依赖 P1。可独立先上的是 **P2a 的本地翻译骨架**。
 

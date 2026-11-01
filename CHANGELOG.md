@@ -55,6 +55,13 @@
 - 真机验证（OPD2404 / Android 16 / Fuse-Proxy P1 在场）：经注入应用命名空间写 3 个文件 → 事件到达 → 1.95s 后一批扫完（3 次扫描间隔约 250ms），3 行全部入库；事件只对**被注入应用**的写入产生（shell/adb 直写不触发），daemon 不在时仅少一个加速器。
 - 单测 158 项（新增 `FuseEventTest` 5、`ScanQueryCacheTest` 7、`ScanDebouncerTest` 7）。
 
+### 真机验收（FUSE 联动 P4）
+
+- rename 的补扫改为「先按 QUERY 翻译、再扫**真实父目录**」：重定向场景下源路径已不存在，此前直接扫视图父目录会扫到不存在的目录，旧行残留成幽灵条目（`ScanDebouncer.Request.scanParent` + `FuseEventBridge.scanParentOf`）。
+- 补扫线程的 QUERY 超时放宽到 10ms（`SCAN_QUERY_TIMEOUT_MS`，`ScanQueryClient.query(spath, uid, timeoutMs)` 新增参数）：2ms 是给 MediaProvider binder 线程的红线，补扫线程首次查询含建连（~1ms），按 2ms 判会周期性把「能翻译」误判成「问不到」，重定向文件被扫了虚拟路径、相册里看不到。
+- 真机验收（OPD2404 / Android 16，`FUSE-EVENTS.md` §6 六条）：REDIRECT 单行入库 ✅；rename 无幽灵行 ✅；开关关闭后不再登记订阅、写文件无补扫日志，20 次 query 的 MediaProvider CPU 与开启时同为 6 ticks ✅；kill daemon 后进程不崩溃、自动重连 ✅；短暂冻结 daemon 触发熔断，日志 `channel unavailable (timeout) 5x`，设置页显示「已降级（20 秒）」、冷却后恢复「可用」✅；RO 条目按「写入被拒 + 无幽灵行」验收；工作资料条目因本机只有 user 0 记 N/A。
+- 单测 159→160 项（`ScanDebouncerTest` 新增「parent scan intent wins when the same path is queued twice」）。
+
 ### 用量记录
 
 - 有界存储：表结构升级到 v4（`UsageRecord` + `RecordMaintenance`），记录按「应用 + 媒体集合 + 过滤状态 + 1 分钟窗口」聚合计数，明细只保留一次采样（≤16 条 / 8 KiB）。

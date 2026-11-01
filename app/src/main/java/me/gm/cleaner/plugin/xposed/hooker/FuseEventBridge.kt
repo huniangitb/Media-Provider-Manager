@@ -60,6 +60,15 @@ class FuseEventBridge(
         /** 全局扫描限速：≤4 次/秒（文档 §5 P3）。 */
         const val MIN_SCAN_INTERVAL_MS = 250L
 
+        /**
+         * 补扫线程的 QUERY 超时：比 binder 线程的 2ms 宽一个数量级。
+         *
+         * 2ms 是给 MediaProvider binder 线程的红线（那里卡住会拖死全系统媒体查询）；
+         * 补扫跑在自己的线程上，首次查询还要建连（实测 ~1ms），2ms 会周期性把「能翻译」
+         * 误判成「问不到」，结果是重定向文件扫了虚拟路径、相册里看不到。
+         */
+        const val SCAN_QUERY_TIMEOUT_MS = 10
+
         /** 事件队列：解析线程跟不上时丢最旧，绝不阻塞 native 回调。 */
         private const val EVENT_QUEUE_CAPACITY = 1024
 
@@ -263,9 +272,15 @@ class FuseEventBridge(
                     clock(),
                 )
                 event.srcSpath?.let { src ->
-                    // rename 的源路径已经不存在：扫它的父目录，让 MediaProvider 清掉旧行
+                    // rename 的源路径已经不存在：扫它**真实所在的父目录**，让 MediaProvider 清掉旧行
+                    // （重定向场景下父目录要按 QUERY 的权威翻译算，不能直接用视图父目录）
                     debouncer.offer(
-                        ScanDebouncer.Request(parentOf(src), uid = event.uid, pkg = event.pkg),
+                        ScanDebouncer.Request(
+                            path = src,
+                            uid = event.uid,
+                            pkg = event.pkg,
+                            scanParent = true,
+                        ),
                         clock(),
                     )
                 }
@@ -312,6 +327,10 @@ class FuseEventBridge(
     private fun scanBatch(batch: ScanDebouncer.Batch) {
         for (request in batch.requests) {
             if (!running) return
+            if (request.scanParent) {
+                scanParentOf(request)
+                continue
+            }
             val decision = try {
                 translate(request)
             } catch (t: Throwable) {
@@ -334,6 +353,50 @@ class FuseEventBridge(
             } else if (L.isDebug) {
                 L.d("FuseEvent", "scan(${decision.reason}): ${decision.path}")
             }
+        }
+    }
+
+    /**
+     * rename 的收尾：扫**真实目录**而不是文件。
+     *
+     * 路径先按 QUERY 翻译（缓存命中就不发通讯），然后取父目录扫描；MediaProvider 扫目录时会
+     * 发现「旧文件已不存在」，从而删掉幽灵行、同时索引改名后的新文件。
+     */
+    private fun scanParentOf(request: ScanDebouncer.Request) {
+        val resolved = resolvePath(request)
+        val dir = parentOf(resolved)
+        throttle()
+        val ok = scanner(dir)
+        scanCount.incrementAndGet()
+        if (!ok) {
+            errorCount.incrementAndGet()
+            if (L.isDebug) L.d("FuseEvent", "scan parent failed: $dir")
+        } else if (L.isDebug) {
+            L.d("FuseEvent", "scan parent(rename): $dir")
+        }
+    }
+
+    /** 只求「这条路径的真实落点」，不管它存不存在（rename 的源路径必然不存在）。 */
+    private fun resolvePath(request: ScanDebouncer.Request): String {
+        if (request.uid >= 0) {
+            val query = try {
+                queryClient.query(request.path, request.uid, SCAN_QUERY_TIMEOUT_MS)
+            } catch (t: Throwable) {
+                null
+            }
+            val spath = query?.spath
+            if (query != null && query.ok && !query.busy && !spath.isNullOrEmpty()) return spath
+        }
+        return try {
+            val snapshot = templates()
+            val applicable = snapshot.getApplicableTemplates(request.pkg)
+            if (applicable.isEmpty()) {
+                request.path
+            } else {
+                snapshot.resolveRedirect(applicable, request.path)
+            }
+        } catch (t: Throwable) {
+            request.path
         }
     }
 
@@ -360,7 +423,7 @@ class FuseEventBridge(
     private fun translate(request: ScanDebouncer.Request): ScanTranslation.Decision {
         val query = if (request.uid >= 0) {
             try {
-                queryClient.query(request.path, request.uid)
+                queryClient.query(request.path, request.uid, SCAN_QUERY_TIMEOUT_MS)
             } catch (t: Throwable) {
                 null
             }

@@ -44,8 +44,18 @@ class ScanDebouncer(
         const val MAX_DIRS = 256
     }
 
-    /** 一条待扫请求：路径 + 写入方身份（QUERY 的 uid 语义：由 daemon 判断该 uid 能否看见）。 */
-    data class Request(val path: String, val uid: Int, val pkg: String)
+    /**
+     * 一条待扫请求：路径 + 写入方身份（QUERY 的 uid 语义：由 daemon 判断该 uid 能否看见）。
+     *
+     * [scanParent] 用于 rename：源路径本身已经不存在，只有扫**它所在的真实目录**才能让
+     * MediaProvider 发现「这个文件没了」并删掉旧行（逐文件扫描不会清理兄弟条目）。
+     */
+    data class Request(
+        val path: String,
+        val uid: Int,
+        val pkg: String,
+        val scanParent: Boolean = false,
+    )
 
     data class Batch(val dir: String, val requests: List<Request>)
 
@@ -83,7 +93,10 @@ class ScanDebouncer(
                 )
                 return true
             }
-            existing.requests[request.path] = request
+            val merged = existing.requests[request.path]
+            // 同一路径既是「扫文件」又是「扫父目录」时，按更强的父目录语义合并
+            existing.requests[request.path] =
+                if (merged?.scanParent == true) merged.copy(scanParent = true) else request
             // 续命但不无限续：deadline 只会推后，且不越过 firstAt + maxDelayMs
             val extended = minOf(now + debounceMs, existing.firstAt + maxDelayMs)
             if (extended > existing.deadline) existing.deadline = extended
