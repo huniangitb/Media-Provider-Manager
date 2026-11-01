@@ -31,11 +31,12 @@ import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
+import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 
-class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker, MediaProviderHooker {
+class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
         if (chain.isFuseThread || chain.isSystemCallingPackage) {
@@ -71,6 +72,30 @@ class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker
         } catch (t: Throwable) {
             dlog("Error getting userWhereArgs: $t")
             null
+        }
+
+        // 热加载后新代码不会继承旧 generation 的 ManagerService：首次拦截时按 provider 的 Context 重建
+        val service = try {
+            services.get((chain.thisObject as? android.content.ContentProvider)?.context)
+        } catch (t: Throwable) {
+            L.e("DeleteHooker", "ManagerService unavailable, passing delete through", t)
+            return chain.proceed()
+        }
+
+        /** RULES SNAPSHOT + FAST PATH */
+        // 删除前本来要先自己查一遍「要删哪些行」才能判断只读规则（多一次 query + 反射），
+        // 该应用没有任何生效规则、也没开用量记录时这些代价都是白付的：直接放行。
+        val callingPkg = try {
+            chain.callingPackage
+        } catch (t: Throwable) {
+            dlog("Error getting calling package: $t")
+            ""
+        }
+        val templates = service.ruleSp.templates
+        val applicableTemplates = templates.getApplicableTemplates(callingPkg)
+        val recording = service.recordingEnabled
+        if (applicableTemplates.isEmpty() && !recording) {
+            return chain.proceed()
         }
 
         /** PARSE */
@@ -186,11 +211,11 @@ class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker
             else -> return chain.proceed() // We don't care about these data, just ignore.
         }
 
-        // 只读路径检查：阻止删除 readOnlyPaths 中的文件
+        // 只读路径检查：阻止删除 readOnlyPaths 中的文件。
+        // 批量删除时这里会逐行匹配：先廉价判断「有没有任何只读规则」，没有就整段跳过。
         try {
-            val hasReadOnly = data.any { d ->
-                service.ruleSp.templates.isReadOnlyPath(d, chain.callingPackage)
-            }
+            val hasReadOnly = applicableTemplates.any { !it.readOnlyPaths.isNullOrEmpty() } &&
+                    data.any { d -> templates.isReadOnlyPath(applicableTemplates, d) }
             if (hasReadOnly) {
                 return 0
             }
@@ -203,13 +228,13 @@ class DeleteHooker(private val service: ManagerService) : XposedInterface.Hooker
         /** RECORD - use async insert */
         // 写库的明细必须有界：删除前的 data 列表仍按原逻辑完整收集（只读路径检查要用全部
         // 路径），但记录只带最多 MAX_DETAILS 条样本，并显式标记为「已截断的前置样本」。
-        if (service.recordingEnabled) {
+        if (recording) {
             val sampleSize = minOf(data.size, RecordPolicy.MAX_DETAILS)
             service.insertRecordAsync(
                 MediaProviderRecord(
                     0,
                     System.currentTimeMillis(),
-                    chain.callingPackage,
+                    callingPkg,
                     match,
                     OP_DELETE,
                     data.take(sampleSize),

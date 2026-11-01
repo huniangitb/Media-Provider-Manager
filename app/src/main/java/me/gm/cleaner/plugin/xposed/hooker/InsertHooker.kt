@@ -29,20 +29,26 @@ import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_INSERT
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.xposed.ManagerService
+import me.gm.cleaner.plugin.xposed.ServiceHolder
+import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
 import java.util.*
 
-class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker, MediaProviderHooker {
+class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
         if (chain.isFuseThread || chain.isSystemCallingPackage) {
             return chain.proceed()
         }
         /** ARGUMENTS */
-        dlog("insertFile called. Args size: ${chain.args.size}")
-        chain.args.forEachIndexed { index, arg ->
-            dlog("arg[$index]: ${arg?.javaClass?.name} = $arg")
+        // 参数转储只在 debug 下做：每次 insert 都拼 N+1 个字符串、调 N+1 次 getArgs()
+        if (L.isDebug) {
+            val args = chain.args
+            L.d("InsertHooker", "insertFile called. Args size: " + args.size)
+            args.forEachIndexed { index, arg ->
+                L.d("InsertHooker", "arg[" + index + "]: " + arg?.javaClass?.name + " = " + arg)
+            }
         }
 
         val match = try {
@@ -87,13 +93,40 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
             return chain.proceed()
         }
 
+        // 热加载后新代码不会继承旧 generation 的 ManagerService：首次拦截时按 provider 的 Context 重建
+        val service = try {
+            services.get((chain.thisObject as? android.content.ContentProvider)?.context)
+        } catch (t: Throwable) {
+            L.e("InsertHooker", "ManagerService unavailable, passing insert through", t)
+            return chain.proceed()
+        }
+
+        /** RULES SNAPSHOT + FAST PATH */
+        // 规则可能被热替换：一次拦截只取一份快照，过滤 / 只读 / 重定向共用，
+        // 不再各自去查一次 LRU 缓存（每次查询都要抢同一把锁）。
+        val callingPkg = try {
+            chain.callingPackage
+        } catch (t: Throwable) {
+            dlog("Error getting calling package: $t")
+            ""
+        }
+        val templates = service.ruleSp.templates
+        val applicableTemplates = templates.getApplicableTemplates(callingPkg)
+        val insertTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
+        val recording = service.recordingEnabled
+        // 快速放行：这个应用没有任何生效规则、且记录关闭时，连 ensureUniqueFileColumns 的
+        // 反射链（6-8 次 findMethodUp + invoke）都不必跑 —— MediaProvider 自己会补这些列。
+        if (insertTemplates.isEmpty() && applicableTemplates.isEmpty() && !recording) {
+            return chain.proceed()
+        }
+
         /** PARSE */
         var mimeType = values.getAsString(MediaStore.MediaColumns.MIME_TYPE)
         val wasPathEmpty = wasPathEmpty(values)
         val thisObj = chain.thisObject ?: return chain.proceed()
         if (wasPathEmpty) {
             // Generate path when undefined
-            ensureUniqueFileColumns(thisObj, match, uri, values, mimeType)
+            ensureUniqueFileColumns(service, thisObj, match, uri, values, mimeType)
         }
         val data = values.getAsString(MediaStore.MediaColumns.DATA)
         if (mimeType.isNullOrEmpty()) {
@@ -107,13 +140,8 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         }
 
         /** INTERCEPT */
-        // 规则可能被热替换，这里取一次快照 + 只解析一次调用包名，
-        // 保证同一次拦截内模板与包名一致（也避免热路径反复反射）
-        val callingPkg = chain.callingPackage
-        val templates = service.ruleSp.templates
-        val filteredTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
         val shouldIntercept = templates
-            .applyTemplates(filteredTemplates, listOf(data), listOf(mimeType)).first()
+            .applyTemplates(insertTemplates, listOf(data), listOf(mimeType)).first()
         if (shouldIntercept) {
             return null
         }
@@ -121,14 +149,14 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         // 只读路径检查：若 data 在 readOnlyPaths 中则拒绝写入
         if (!data.isNullOrEmpty()) {
             try {
-                if (templates.isReadOnlyPath(data, callingPkg)) {
+                if (templates.isReadOnlyPath(applicableTemplates, data)) {
                     return null
                 }
             } catch (_: Exception) {}
 
             // 重定向：只应用当前应用自己的模板，改写 values[DATA] 为 target
             try {
-                val redirectData = templates.resolveRedirect(data, callingPkg)
+                val redirectData = templates.resolveRedirect(applicableTemplates, data)
                 if (redirectData != data) {
                     values.put(MediaStore.MediaColumns.DATA, redirectData)
                 }
@@ -138,7 +166,7 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
         /** RECORD - use async insert */
         // 记录失败不能影响已经算好的拦截结果（fail-open 只针对记录本身）
         try {
-            if (service.recordingEnabled) {
+            if (recording) {
                 service.insertRecordAsync(
                     MediaProviderRecord(
                         0,
@@ -173,7 +201,8 @@ class InsertHooker(private val service: ManagerService) : XposedInterface.Hooker
     }
 
     private fun ensureUniqueFileColumns(
-        thisObject: Any, match: Int, uri: Uri, values: ContentValues, mimeType: String?
+        service: ManagerService,
+        thisObject: Any, match: Int, uri: Uri, values: ContentValues, mimeType: String?,
     ) {
         var defaultMimeType = ClipDescription.MIMETYPE_UNKNOWN
         var defaultPrimary = Environment.DIRECTORY_DOWNLOADS

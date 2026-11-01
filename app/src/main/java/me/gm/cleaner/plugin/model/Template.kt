@@ -24,6 +24,7 @@ import me.gm.cleaner.plugin.xposed.hooker.InsertHooker
 import me.gm.cleaner.plugin.xposed.hooker.QueryHooker
 import me.gm.cleaner.plugin.xposed.util.FileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
+import java.util.concurrent.ConcurrentHashMap
 
 data class Template(
     @field:SerializedName("template_name") val templateName: String,
@@ -90,17 +91,24 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     }
 
     // 按 (操作, 包名) 缓存的过滤结果。
-    // 用 accessOrder=true 的 LinkedHashMap 做有界 LRU：命中/写入都是 O(1)，
-    // 不再维护额外的 access-order 队列（原实现每次命中都要 O(n) 的队列 remove）。
-    private val filteredCache: MutableMap<String, List<Template>> =
-        object : LinkedHashMap<String, List<Template>>(16, 0.75f, true) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<String, List<Template>>?
-            ): Boolean = size > MAX_CACHE_SIZE
-        }
+    // 每次媒体查询都要读这张表，命中必须是单次 map 访问：ConcurrentHashMap 无锁读，
+    // 不像访问序 LinkedHashMap 那样每次 get 都改链表、还要在外部抢 monitor。
+    private val filteredCache = ConcurrentHashMap<String, List<Template>>()
+
+    /**
+     * 规则路径解析缓存。
+     *
+     * [resolveRulePath] 处在拦截热路径上：每次 insert 的过滤 / 只读 / 重定向检查、批量删除的
+     * 每一行、反向重定向的每一行都会调用它，而它每次都要跑一遍正则与字符串拼接。键是配置里的
+     * 原始字符串（数量由配置决定，天然有界），值是解析后的绝对路径。
+     */
+    private val resolvedRulePathCache = ConcurrentHashMap<String, String>()
 
     companion object {
         private const val MAX_CACHE_SIZE = 512
+
+        /** 规则路径解析缓存的条目上限（键是配置里的原始路径，数量由配置决定） */
+        private const val MAX_PATH_CACHE_SIZE = 256
 
         /** 应用级模板缓存键前缀（见 getApplicableTemplates） */
         private const val APPLICABLE_CACHE_PREFIX = "rules:"
@@ -136,7 +144,8 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
      * Clear the cache. Should be called when templates are updated.
      */
     fun clearCache() {
-        synchronized(filteredCache) { filteredCache.clear() }
+        filteredCache.clear()
+        resolvedRulePathCache.clear()
     }
 
     /**
@@ -242,11 +251,18 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
                 template.allowPaths.isNullOrEmpty() &&
                 !template.enableSandbox
 
-    /** 带 LRU 淘汰的模板缓存查询（命中与写入均为 O(1)） */
-    private fun cached(key: String, compute: () -> List<Template>): List<Template> =
-        synchronized(filteredCache) {
-            filteredCache[key] ?: compute().also { filteredCache[key] = it }
-        }
+    /**
+     * 模板缓存查询：命中即一次 CHM 读；未命中时重复计算是安全的（纯函数）。
+     * 满了就整体丢弃，代价是每包多一次过滤，换掉每次查询都要走的淘汰簿记。
+     * 不用 computeIfAbsent：它会在过滤（整表扫描）期间持桶锁，热路径上更糟。
+     */
+    private fun cached(key: String, compute: () -> List<Template>): List<Template> {
+        filteredCache[key]?.let { return it }
+        val computed = compute()
+        if (filteredCache.size >= MAX_CACHE_SIZE) filteredCache.clear()
+        filteredCache[key] = computed
+        return computed
+    }
 
     /**
      * 将远程配置中的相对路径解析为绝对路径。
@@ -323,6 +339,14 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
      * 规则里的 "/DCIM/" 与 "/DCIM" 等价，避免拼接时丢分隔符或 contains() 匹配失败。
      */
     private fun resolveRulePath(path: String): String {
+        resolvedRulePathCache[path]?.let { return it }
+        val resolved = resolveRulePathUncached(path)
+        if (resolvedRulePathCache.size >= MAX_PATH_CACHE_SIZE) resolvedRulePathCache.clear()
+        resolvedRulePathCache[path] = resolved
+        return resolved
+    }
+
+    private fun resolveRulePathUncached(path: String): String {
         val abs = resolvePath(path)
         return if (abs.length > 1) abs.trimEnd('/') else abs
     }
@@ -359,11 +383,18 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     fun isReadOnlyPath(path: String, packageName: String = ""): Boolean =
         isReadOnlyPath(getApplicableTemplates(packageName), path)
 
-    private fun isReadOnlyPath(templates: List<Template>, path: String): Boolean {
+    /**
+     * 用已经取好的模板快照做只读检查（热路径专用：一次拦截里模板快照与重定向规则只取一次，
+     * 不再为每个路径重复查 LRU 缓存）。
+     */
+    fun isReadOnlyPath(applicableTemplates: List<Template>, path: String): Boolean =
+        isReadOnlyPathInternal(applicableTemplates, path)
+
+    private fun isReadOnlyPathInternal(templates: List<Template>, path: String): Boolean {
         if (path.isEmpty()) return false
         // 重定向让 source 与 target 指向同一份文件，两个方向都要检查：
         // 只读规则写在 source 上时，落到 target 的文件同样受保护（反之亦然）
-        val candidates = arrayOf(path, resolveRedirect(templates, path), reverseRedirect(templates, path))
+        val candidates = arrayOf(path, resolveRedirectInternal(templates, path), reverseRedirect(templates, path))
         return candidates.any { candidate ->
             templates.any { t ->
                 t.readOnlyPaths?.any { FileUtils.contains(resolveRulePath(it), candidate) } == true
@@ -380,7 +411,11 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     fun resolveRedirect(path: String, packageName: String = ""): String =
         resolveRedirect(getApplicableTemplates(packageName), path)
 
-    private fun resolveRedirect(templates: List<Template>, path: String): String =
+    /** 用已经取好的模板快照做重定向（热路径专用，避免重复查 LRU 缓存） */
+    fun resolveRedirect(applicableTemplates: List<Template>, path: String): String =
+        resolveRedirectInternal(applicableTemplates, path)
+
+    private fun resolveRedirectInternal(templates: List<Template>, path: String): String =
         remapByRules(templates, path, guardIdempotent = true) { rule ->
             resolveRulePath(rule.source) to resolveRulePath(rule.target)
         }
@@ -423,5 +458,23 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     private fun reverseRedirect(templates: List<Template>, path: String): String =
         remapByRules(templates, path, guardIdempotent = false) { rule ->
             resolveRulePath(rule.target) to resolveRulePath(rule.source)
+        }
+
+    /**
+     * 预先算好该应用的反向重定向规则表（target → source，均已解析成绝对路径）。
+     *
+     * [me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper] 每读一行 _data 都要改写，
+     * 若每行都重新遍历模板 + 解析路径，大结果集会把成本放大到 O(行数 × 规则数)。
+     * 这里一次性算好，逐行只剩一次前缀比较。
+     */
+    fun reverseRedirectMappings(packageName: String): List<PathMapping> =
+        reverseRedirectMappings(getApplicableTemplates(packageName))
+
+    /** 同上，直接复用已经取好的模板快照（热路径专用） */
+    fun reverseRedirectMappings(applicableTemplates: List<Template>): List<PathMapping> =
+        applicableTemplates.flatMap { template ->
+            template.redirectRules.orEmpty().map { rule ->
+                PathMapping(resolveRulePath(rule.target), resolveRulePath(rule.source))
+            }
         }
 }

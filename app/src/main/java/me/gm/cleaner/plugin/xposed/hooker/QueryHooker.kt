@@ -35,41 +35,43 @@ import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
+import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper
 import java.util.function.Consumer
 import java.util.function.Function
 
-class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker, MediaProviderHooker {
+class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
-        L.e("QueryHooker", "=== intercept called ===")
         val isFuse = try { chain.isFuseThread } catch (t: Throwable) { L.e("QueryHooker", "isFuseThread threw", t); false }
-        L.e("QueryHooker", "isFuseThread=$isFuse")
         if (isFuse) {
-            L.e("QueryHooker", "SKIP: FUSE thread detected")
             return chain.proceed()
         }
         val callingPkg = try { chain.callingPackage } catch (t: Throwable) { L.e("QueryHooker", "callingPackage threw", t); "" }
-        L.e("QueryHooker", "callingPkg='$callingPkg'")
         /** ARGUMENTS */
         val uri = try { chain.getArg(0) as Uri } catch (t: Throwable) { L.e("QueryHooker", "getArg(0) failed", t); return chain.proceed() }
-        val projection = (chain.getArgs().getOrNull(1) as? Array<*>)?.mapNotNull { it as? String }?.toTypedArray()
-        val queryArgs = chain.getArgs().getOrNull(2) as? Bundle ?: Bundle.EMPTY
-        val signal = chain.getArgs().getOrNull(3) as? CancellationSignal
-        L.e("QueryHooker", "uri=$uri, projection=${projection?.contentToString()}, callingPkg='$callingPkg'")
+        val args = chain.getArgs()
+        val projection = (args.getOrNull(1) as? Array<*>)?.mapNotNull { it as? String }?.toTypedArray()
+        val queryArgs = args.getOrNull(2) as? Bundle ?: Bundle.EMPTY
+        val signal = args.getOrNull(3) as? CancellationSignal
 
         val isSystemMaintenance = callingPkg in MediaTables.SYSTEM_CALLING_PACKAGES &&
                 projection != null &&
                 projection.none { it.equals(FileColumns.DATA, ignoreCase = true) || it.equals("_data", ignoreCase = true) }
 
         if (isSystemMaintenance) {
-            L.e("QueryHooker", "SKIP: system maintenance query from $callingPkg")
             return chain.proceed()
         }
-        L.e("QueryHooker", "isClientQuery check: callingPkg='$callingPkg', uri=$uri")
+        // 热加载后新代码不会继承旧 generation 的 ManagerService：首次拦截时按 provider 的 Context 重建
+        val service = try {
+            services.get((chain.thisObject as? android.content.ContentProvider)?.context)
+        } catch (t: Throwable) {
+            L.e("QueryHooker", "ManagerService unavailable, passing query through", t)
+            return chain.proceed()
+        }
+
         if (isClientQuery(callingPkg, uri)) {
-            L.e("QueryHooker", "handleClientQuery: callingPkg='$callingPkg', uri=$uri")
-            return handleClientQuery(projection, queryArgs)
+            return handleClientQuery(service, projection, queryArgs)
         }
 
         // 按包查询熔断：某应用查询频率异常时直接放行原始查询，本模块不再为它付出任何代价。
@@ -78,36 +80,32 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         // 隐私权衡（与上游一致）：被熔断期间该应用的过滤与记录都不生效，但 trip/recover 一定打日志。
         when (service.queryCircuitBreaker.record(callingPkg)) {
             QueryCircuitBreaker.TRIPPED -> {
-                logCircuitEvent(callingPkg, tripped = true)
+                logCircuitEvent(service, callingPkg, tripped = true)
                 return chain.proceed()
             }
 
             QueryCircuitBreaker.TRIPPED_NOW -> return chain.proceed()
 
-            QueryCircuitBreaker.RECOVERED -> logCircuitEvent(callingPkg, tripped = false)
+            QueryCircuitBreaker.RECOVERED -> logCircuitEvent(service, callingPkg, tripped = false)
         }
 
-        L.e("QueryHooker", "matchUri: uri=$uri")
         val table = try {
             chain.matchUri(uri, chain.isCallingPackageAllowedHidden)
         } catch (t: Throwable) {
             L.e("QueryHooker", "matchUri failed for $uri, callingPackage=$callingPkg", t)
             return chain.proceed()
         }
-        L.e("QueryHooker", "matchUri result: table=$table")
 
         // 规则快照：一次查询内模板保持一致；取用按调用应用作用域（应用专属 → 传统全局 → 被动全局）
         val templates = service.ruleSp.templates
+        val applicableTemplates = templates.getApplicableTemplates(callingPkg)
         val scopedTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
         // 记录开关跟随记录写者：写者未就绪/不可写/被关掉时，查询不再为记录付出任何代价
         val shouldRecord = service.recordingEnabled
         // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
         // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
-        val hasRedirect = templates
-            .getApplicableTemplates(callingPkg)
-            .any { t -> !t.redirectRules.isNullOrEmpty() }
-        if (scopedTemplates.isEmpty() && !shouldRecord && !hasRedirect) {
-            L.e("QueryHooker", "SKIP: no applicable template for '$callingPkg', no redirect, record disabled")
+        val redirectMappings = templates.reverseRedirectMappings(applicableTemplates)
+        if (scopedTemplates.isEmpty() && !shouldRecord && redirectMappings.isEmpty()) {
             return chain.proceed()
         }
 
@@ -118,8 +116,8 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         val honoredArgs = Consumer<String> { t ->
             honoredArgsSet.add(t)
         }
-        resolveQueryArgs(chain, query, honoredArgs)
-        recoverAbusiveQueryArgs(chain, uri, query)
+        resolveQueryArgs(service, chain, query, honoredArgs)
+        recoverAbusiveQueryArgs(service, chain, uri, query, callingPkg)
 
         /** FILTER PUSHDOWN */
         // 关键顺序：过滤条件必须在 getQueryBuilder / 分页之前合进 Bundle，
@@ -138,12 +136,11 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
                 ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
                 merged.arguments.toTypedArray(),
             )
-            L.e("QueryHooker", "pushdown filter for '$callingPkg': ${merged.clause} args=${merged.arguments}")
         }
 
         val dataProjection = when {
             projection == null -> null
-            table in setOf(MediaTables.IMAGES_THUMBNAILS, MediaTables.VIDEO_THUMBNAILS) -> projection + FileColumns.DATA
+            THUMBNAIL_TABLES.contains(table) -> projection + FileColumns.DATA
             else -> projection + arrayOf(FileColumns.DATA, FileColumns.MIME_TYPE)
         }
         val thisObj = chain.thisObject ?: return chain.proceed().also { L.e("QueryHooker", "SKIP: thisObject is null") }
@@ -154,16 +151,14 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             L.e("QueryHooker", "getDatabaseForUri failed: $t")
             null
         }
-        L.e("QueryHooker", "getDatabaseForUri result: helper=${helper != null}")
         val qb = callGetQueryBuilder(thisObj, TYPE_QUERY, table, uri, query, honoredArgs)
-        L.e("QueryHooker", "callGetQueryBuilder result: qb=${qb != null}")
 
         if (qb == null) {
             L.e("QueryHooker", "QueryBuilder is null (getQueryBuilder reflection failed), skipping hook logic and recording. uri=$uri, callingPackage=$callingPkg")
             return chain.proceed()
         }
 
-        val c = executeQuery(qb, helper, table, uri, query, dataProjection, signal)
+        val c = executeQuery(service, qb, helper, table, uri, query, dataProjection, signal)
         if (c == null) {
             // 过滤条件被 MediaProvider 拒绝（列不存在 / SQL 语法差异）：退回原始查询，
             // 宁可这次漏过滤，也不能让应用完全查不了库。
@@ -176,12 +171,12 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             c.close()
             return chain.proceed()
         }
-        dlog("Query returned ${c.count} items")
+        if (L.isDebug) dlog("Query returned ${c.count} items")
 
         try {
             if (shouldRecord) {
                 recordQueryUsage(
-                    chain, thisObj, helper, table, uri, unfilteredQuery,
+                    service, chain, thisObj, helper, table, uri, unfilteredQuery,
                     scopedTemplates, sqlFilter != null, c, signal,
                 )
             }
@@ -190,7 +185,7 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
         }
 
         // 反向重定向：只使用当前调用应用自己的模板（hasRedirect 已在入口按作用域算好）
-        return if (hasRedirect) RedirectCursorWrapper(c, templates, callingPkg) else c
+        return if (redirectMappings.isNotEmpty()) RedirectCursorWrapper(c, redirectMappings) else c
     }
 
     /**
@@ -200,7 +195,9 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
      * 本分支的 MediaProviderRecord 没有 trip/recover 的 sample kind，故这里只打日志、
      * 不写用量记录（与上游的差异，见移植报告）。
      */
-    private fun logCircuitEvent(callingPackage: String, tripped: Boolean) {
+    private fun logCircuitEvent(
+        service: ManagerService, callingPackage: String, tripped: Boolean,
+    ) {
         val breaker = service.queryCircuitBreaker
         if (tripped) {
             L.e(
@@ -232,6 +229,7 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
      * 记录永远不改变媒体操作的结果：这里任何异常都只影响诊断数据。
      */
     private fun recordQueryUsage(
+        service: ManagerService,
         chain: XposedInterface.Chain,
         thisObj: Any,
         helper: Any?,
@@ -341,6 +339,7 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             if (QueryFilter.needsMediaTypeColumn(table)) add(FileColumns.MEDIA_TYPE)
         }.toTypedArray()
         val cursor = executeQuery(
+            services.current() ?: return null,
             qb, helper, table, uri, sampleQuery, projection, signal, limit,
         ) ?: return null
         return cursor.use { readRowsFromCursor(it, MAX_SAMPLE_ROWS) }
@@ -348,6 +347,7 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
 
     /** 执行 QueryBuilder.query；R 走 Bundle 重载，Q 走 9 参数重载。失败返回 null。 */
     private fun executeQuery(
+        service: ManagerService,
         qb: Any,
         helper: Any?,
         table: Int,
@@ -417,12 +417,12 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
             else -> null
         }
     } catch (t: Throwable) {
-        L.e("QueryHooker", "Error in qb.query: $t")
         null
     }
 
     /** 把调用方提供的 query Bundle 规范化成 MediaProvider 期望的形式（R+）。 */
     private fun resolveQueryArgs(
+        service: ManagerService,
         chain: XposedInterface.Chain,
         query: Bundle,
         honoredArgs: Consumer<String>,
@@ -445,18 +445,39 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
                 }
             )
         } catch (t: Throwable) {
-            L.e("QueryHooker", "Error in resolveQueryArgs: $t")
         }
     }
 
+    /**
+     * 调用方的 targetSdkVersion：应用安装期间不会变，按包缓存一次即可。
+     * 没有缓存时，每次被拦截的查询都要付一次反射调用。
+     */
+    private fun callingTargetSdkVersion(chain: XposedInterface.Chain, callingPkg: String): Int? {
+        val thisObj = chain.thisObject ?: return null
+        if (callingPkg.isNotEmpty()) targetSdkCache[callingPkg]?.let { return it }
+        val getTargetSdk = findMethodUp(thisObj.javaClass, "getCallingPackageTargetSdkVersion")
+            ?: return null
+        val version = try {
+            getTargetSdk.invoke(thisObj) as Int
+        } catch (t: Throwable) {
+            L.e("QueryHooker", "getCallingPackageTargetSdkVersion failed", t)
+            return null
+        }
+        if (callingPkg.isNotEmpty()) {
+            if (targetSdkCache.size >= TARGET_SDK_CACHE_LIMIT) targetSdkCache.clear()
+            targetSdkCache[callingPkg] = version
+        }
+        return version
+    }
+
     /** 老 targetSdk 应用可能提交「滥用型」sortOrder/limit/selection，按系统规则回收。 */
-    private fun recoverAbusiveQueryArgs(chain: XposedInterface.Chain, uri: Uri, query: Bundle) {
+    private fun recoverAbusiveQueryArgs(
+        service: ManagerService,
+        chain: XposedInterface.Chain, uri: Uri, query: Bundle, callingPkg: String,
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         try {
-            val thisObj = chain.thisObject ?: return
-            val getTargetSdk = findMethodUp(thisObj.javaClass, "getCallingPackageTargetSdkVersion")
-            if (getTargetSdk == null) return
-            val targetSdkVersion = getTargetSdk.invoke(thisObj) as Int
+            val targetSdkVersion = callingTargetSdkVersion(chain, callingPkg) ?: return
             val databaseUtilsClass = MediaProviderHooker.findClassCached(
                 "com.android.providers.media.util.DatabaseUtils", service.classLoader
             )
@@ -479,10 +500,8 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
     private fun isClientQuery(callingPackage: String, uri: Uri): Boolean {
         val pkgMatch = callingPackage == BuildConfig.APPLICATION_ID
         val uriMatch = uri == MediaStore.Images.Media.INTERNAL_CONTENT_URI
-        L.d("QueryHooker", "isClientQuery check: callingPackage='$callingPackage' (expected='${BuildConfig.APPLICATION_ID}', match=$pkgMatch), uri=$uri (expected=${MediaStore.Images.Media.INTERNAL_CONTENT_URI}, match=$uriMatch)")
 
         if (!pkgMatch || !uriMatch) {
-            L.d("QueryHooker", "isClientQuery FAILED: pkgMatch=$pkgMatch, uriMatch=$uriMatch")
             return false
         }
         return true
@@ -492,7 +511,9 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
      * This function handles queries from the client. It takes effect when calling package is
      * [BuildConfig.APPLICATION_ID] and query Uri is [MediaStore.Images.Media.INTERNAL_CONTENT_URI].
      */
-    private fun handleClientQuery(table: Array<String>?, queryArgs: Bundle): Cursor {
+    private fun handleClientQuery(
+        service: ManagerService, table: Array<String>?, queryArgs: Bundle,
+    ): Cursor {
         if (table == null || queryArgs.isEmpty) {
             return MatrixCursor(arrayOf("binder")).apply {
                 extras = bundleOf("me.gm.cleaner.plugin.cursor.extra.BINDER" to service)
@@ -520,6 +541,17 @@ class QueryHooker(private val service: ManagerService) : XposedInterface.Hooker,
 
         /** 采样多取一行，用来判断「还有更多行被截断」。 */
         private const val MAX_SAMPLE_ROWS = RecordPolicy.MAX_DETAILS + 1
+
+        /** targetSdk 缓存上限（键是包名） */
+        private const val TARGET_SDK_CACHE_LIMIT = 256
+
+        /** 按包缓存的调用方 targetSdkVersion：应用安装期间不会变 */
+        private val targetSdkCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+        /** 缩略图表集合：写成常量，避免每次查询都新建一个 Set */
+        private val THUMBNAIL_TABLES = setOf(
+            MediaTables.IMAGES_THUMBNAILS, MediaTables.VIDEO_THUMBNAILS,
+        )
     }
 
 }

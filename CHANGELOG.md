@@ -16,8 +16,13 @@
 
 - **过滤下推到 SQL**：过滤条件合并进 `QUERY_ARG_SQL_SELECTION`，在分页之前生效，修复「先分页再过滤」导致的漏行、页长不足；过滤查询失败时退回未过滤查询（fail-open）。
 - **按包查询熔断**：单个应用查询频率超过阈值（默认 600 次/分钟，可配 30–60000）时，冷却期（默认 30 秒）内直通原始查询，trip / recover 均有日志。
-- 反射结果缓存：`findMethodUp` / `findFieldUp` / FUSE 探测 / 类查找走缓存，降低每次拦截的反射开销。
-- 模板缓存改为有界 LRU（命中与写入 O(1)）。
+- 反射结果缓存：`findMethodUp` / `findFieldUp` / 类查找走缓存；**FUSE 探测按线程缓存**（线程角色在进程生命周期内不变，探测一次即够），热路径上的反射静态调用降为一次 `ThreadLocal.get()`。
+- 模板缓存改为无锁 `ConcurrentHashMap`（原访问序 LRU 每次命中都要改链表并抢同一把 monitor，380 次/秒的并发查询会在锁上排队）。
+- 热路径去冗余：`chain.getArgs()` 每次拦截只取一次；调用方 `targetSdkVersion` 按包缓存；缩略图表集合改为常量；规则路径解析结果缓存（`resolveRulePath` 原先每次都要跑正则 + 拼接）。
+- 一次拦截只取一份模板快照：过滤 / 只读 / 重定向共用同一份 `getApplicableTemplates` 结果，不再各自加锁查缓存。
+- 查询结果的反向重定向改为**预解析映射表**（`PathMapping`）：逐行改写只剩一次前缀比较，不再每行回头查模板缓存并重解析规则路径。
+- 无规则快速放行提前到解析之前：插入在调用 `ensureUniqueFileColumns`（6–8 次反射）之前、删除在「先查一遍要删哪些行」之前就直通，应用没有生效规则且未开记录时不再为模块付任何代价。
+- 日志清理：`QueryHooker` / `InsertHooker` 里调试期添加的逐次追踪日志（release 下 minLogLevel=ERROR 照样输出）删除或降级为 debug，且带参数的日志统一用 `if (L.isDebug)` 短路，避免 release 下白拼字符串。
 
 ### 用量记录
 
@@ -47,7 +52,7 @@
 ### 构建与质量
 
 - 修复 22 个既有 Android Lint error（`lintDebug` 此前一直是红的）：日志级别闸门改名去掉 `LogTagMismatch` 误报、Compose 里的资源读取提到组合期（`stringResource` / `LocalResources`）、Xposed 必需的 `attachInfo` 反射显式抑制并注明理由。
-- 单元测试增至 109 项（新增配置兼容 12 例）。
+- 单元测试增至 118 项（新增配置兼容 12 例、逐行路径映射 6 例、反向重定向映射 3 例）。
 
 ### 稳定性修复
 

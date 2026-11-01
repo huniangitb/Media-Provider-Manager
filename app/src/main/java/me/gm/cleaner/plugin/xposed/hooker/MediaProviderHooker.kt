@@ -48,6 +48,15 @@ interface MediaProviderHooker {
         private val fieldCache = ConcurrentHashMap<Pair<Class<*>, String>, Optional<Field>>()
         private val classCache = ConcurrentHashMap<Pair<ClassLoader?, String>, Class<*>>()
 
+        /**
+         * 每线程 FUSE 探测结果。
+         *
+         * native_is_fuse_thread() 回答的是「当前线程是不是原生 FUSE 守护线程」，
+         * 而线程的角色在进程生命周期内不变（binder 服务线程池的线程不会是 FUSE 守护线程），
+         * 所以每个线程探测一次就够。没有这个缓存时，每次拦截都要付一次反射静态调用。
+         */
+        private val fuseThreadState = ThreadLocal<Boolean?>()
+
         /** 类查找缓存（FuseDaemon / DatabaseUtils 这类每个进程只加载一次） */
         fun findClassCached(name: String, loader: ClassLoader?): Class<*> {
             val key = loader to name
@@ -246,25 +255,28 @@ interface MediaProviderHooker {
         }
     }
 
+    /** 线程角色不随时间变化：首次探测后记住结果，之后只剩一次 ThreadLocal.get()。 */
     val XposedInterface.Chain.isFuseThread: Boolean
-        get() = try {
-            // 类查找与方法查找都走缓存：这是每次拦截都会走的热路径
-            val fuseDaemonCls = findClassCached(
-                "com.android.providers.media.fuse.FuseDaemon",
-                thisObject?.javaClass?.classLoader,
-            )
-            val nativeIsFuseThread = findMethodUp(fuseDaemonCls, "native_is_fuse_thread")
-            if (nativeIsFuseThread == null) {
-                fallbackIsFuseThread()
-            } else {
-                nativeIsFuseThread.invoke(null) as Boolean
-            }
-        } catch (e: ClassNotFoundException) {
+        get() = fuseThreadState.get() ?: probeFuseThread().also { fuseThreadState.set(it) }
+
+    private fun XposedInterface.Chain.probeFuseThread(): Boolean = try {
+        // 类查找与方法查找都走缓存：这是每次拦截都会走的热路径
+        val fuseDaemonCls = findClassCached(
+            "com.android.providers.media.fuse.FuseDaemon",
+            thisObject?.javaClass?.classLoader,
+        )
+        val nativeIsFuseThread = findMethodUp(fuseDaemonCls, "native_is_fuse_thread")
+        if (nativeIsFuseThread == null) {
             fallbackIsFuseThread()
-        } catch (e: Throwable) {
-            dlog("Unexpected error checking FUSE thread: $e")
-            false  // Default to false to avoid blocking legitimate queries
+        } else {
+            nativeIsFuseThread.invoke(null) as Boolean
         }
+    } catch (e: ClassNotFoundException) {
+        fallbackIsFuseThread()
+    } catch (e: Throwable) {
+        dlog("Unexpected error checking FUSE thread: $e")
+        false  // Default to false to avoid blocking legitimate queries
+    }
 
     /**
      * Android 16+ 可能改了 FUSE 架构（FuseDaemon 不再有 native_is_fuse_thread），
@@ -303,7 +315,8 @@ interface MediaProviderHooker {
                     val getPackageName = findMethodUp(identity.javaClass, "getPackageName")
                         ?: return ""
                     val pkg = getPackageName.invoke(identity) as String
-                    dlog("callingPackage resolved: $pkg")
+                    // release 下 dlog 直接 return，但字符串拼接在调用点已经发生，这里短路掉
+                    if (L.isDebug) dlog("callingPackage resolved: $pkg")
                     pkg
                 }
             } catch (e: NoSuchFieldError) {

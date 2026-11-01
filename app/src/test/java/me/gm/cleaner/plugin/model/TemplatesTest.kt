@@ -486,4 +486,43 @@ class TemplatesTest {
             load("not json at all")
         }
     }
+
+    // ------------------------------------------------ 反向重定向映射表（热路径）
+
+    @Test
+    fun reverseRedirectMappingsResolvesTargetsToSources() {
+        val templates = load(scopedRedirects)
+        val mappings = templates.reverseRedirectMappings("com.app.a")
+        // 只包含该应用自己的两条规则，且已解析成绝对路径
+        assertEquals(2, mappings.size)
+        val mapped = listOf("$root/Private/a.jpg", "$root/Hidden/a.jpg")
+            .map { PathMapping.remapAll(mappings, it) }
+        assertEquals(listOf("$root/DCIM/a.jpg", "$root/Movies/a.jpg"), mapped)
+    }
+
+    @Test
+    fun reverseRedirectMappingsIgnoreOtherAppsRules() {
+        val templates = load(scopedRedirects)
+        val mappings = templates.reverseRedirectMappings("com.app.b")
+        assertEquals(1, mappings.size)
+        assertEquals(
+            "$root/DCIM/a.jpg",
+            PathMapping.remapAll(mappings, "$root/PrivateB/a.jpg"),
+        )
+    }
+
+    @Test
+    fun snapshotOverloadsMatchPackageLookup() {
+        val templates = load(scopedRedirects)
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        // 热路径用「快照 + 重载」，结果必须与按包名查询完全一致
+        assertEquals(
+            templates.resolveRedirect("$root/DCIM/a.jpg", "com.app.a"),
+            templates.resolveRedirect(applicable, "$root/DCIM/a.jpg"),
+        )
+        assertEquals(
+            templates.isReadOnlyPath("$root/DCIM/a.jpg", "com.app.a"),
+            templates.isReadOnlyPath(applicable, "$root/DCIM/a.jpg"),
+        )
+    }
 }

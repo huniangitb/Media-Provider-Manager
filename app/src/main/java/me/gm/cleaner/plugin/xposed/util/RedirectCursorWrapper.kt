@@ -20,7 +20,7 @@ import android.database.Cursor
 import android.database.CursorWrapper
 import android.database.CharArrayBuffer
 import android.provider.MediaStore.Files.FileColumns
-import me.gm.cleaner.plugin.model.Templates
+import me.gm.cleaner.plugin.model.PathMapping
 
 /**
  * CursorWrapper 重写 getString，对 _data 列应用反向路径重定向。
@@ -29,13 +29,13 @@ import me.gm.cleaner.plugin.model.Templates
  * 数据库中实际文件路径是 target 前缀，但应用查询到的结果应显示为 source 前缀。
  * 此类在 getString 中拦截 _data 列，将 target 前缀替换回 source。
  *
- * [packageName] 是发起查询的应用：只使用该应用自己的模板做反向重写，
- * 否则 A 应用的重定向规则会把 B 应用的路径也改写成 A 的虚拟路径。
+ * [mappings] 是发起查询的应用自己的反向映射（已解析成绝对路径，见
+ * [me.gm.cleaner.plugin.model.Templates.reverseRedirectMappings]）。逐行改写只用它，
+ * 不再回头查模板缓存或重解析规则路径——每行成本退化成一次前缀比较。
  */
 class RedirectCursorWrapper(
     cursor: Cursor,
-    private val templates: Templates,
-    private val packageName: String,
+    private val mappings: List<PathMapping>,
 ) : CursorWrapper(cursor) {
 
     private var dataColumnIndex: Int = -1
@@ -52,7 +52,7 @@ class RedirectCursorWrapper(
         val value = super.getString(columnIndex)
         if (value == null) return null
         return if (columnIndex == ensureDataColumnIndex()) {
-            templates.reverseRedirect(value, packageName)
+            PathMapping.remapAll(mappings, value)
         } else {
             value
         }
@@ -63,7 +63,7 @@ class RedirectCursorWrapper(
         if (value == null) return null
         if (columnIndex != ensureDataColumnIndex()) return value
         val path = String(value, Charsets.UTF_8)
-        val reversed = templates.reverseRedirect(path, packageName)
+        val reversed = PathMapping.remapAll(mappings, path)
         return reversed.toByteArray(Charsets.UTF_8)
     }
 
