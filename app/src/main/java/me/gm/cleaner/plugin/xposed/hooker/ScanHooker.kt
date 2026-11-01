@@ -93,16 +93,37 @@ class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, 
         val templates = service.ruleSp.templates
         // 一次拦截只取一份快照：只读与重定向共用（等价于一次 LRU 命中，不再各查一次）
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
-        if (applicableTemplates.isEmpty()) {
-            return chain.proceed()
+
+        // 先问 daemon（P2b）：规则含变量/通配/多层作用域，daemon 是唯一真相源。
+        // 通道不可用/拥塞时退回本地规则；本地也没有规则就直接透传（连 stat 都不必做）。
+        val callingUid = try {
+            chain.callingUid
+        } catch (t: Throwable) {
+            dlog("Error getting calling uid: $t")
+            -1
         }
+        val query = if (callingUid >= 0) service.scanQuery.query(original, callingUid) else null
 
         val decision = try {
-            val readOnly = templates.isReadOnlyPath(applicableTemplates, original)
-            val translated = templates.resolveRedirect(applicableTemplates, original)
-            // 只在真正需要翻译时才做存在性检查（stat）：无规则/无命中时就省掉这次 IO
-            val targetExists = translated != original && !readOnly && File(translated).exists()
-            ScanTranslation.decide(original, translated, readOnly, targetExists)
+            if (query != null && !query.busy) {
+                ScanTranslation.decideWithQuery(original, query)
+            } else {
+                if (applicableTemplates.isEmpty()) {
+                    return chain.proceed()
+                }
+                val readOnly = templates.isReadOnlyPath(applicableTemplates, original)
+                val translated = templates.resolveRedirect(applicableTemplates, original)
+                // 只在真正需要翻译时才做存在性检查（stat）：无规则/无命中时就省掉这次 IO
+                val targetExists = translated != original && !readOnly && File(translated).exists()
+                ScanTranslation.decide(original, translated, readOnly, targetExists).let {
+                    // 通道不可用时是「降级会话」：标记出来，日志里能区分「规则说不用扫」与「问不到」
+                    if (query == null) {
+                        it.copy(reason = ScanTranslation.REASON_FALLBACK_LOCAL + ":" + it.reason)
+                    } else {
+                        it
+                    }
+                }
+            }
         } catch (t: Throwable) {
             // 翻译失败一律 fail-open：不能让模块把应用正常的保存流程弄坏
             L.e("ScanHooker", "Failed to translate '$original', passing scan through", t)

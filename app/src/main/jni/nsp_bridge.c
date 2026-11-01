@@ -700,3 +700,173 @@ Java_me_gm_cleaner_plugin_xposed_NativeConfigBridge_nativeStopSubscribe(
         close(fd);
     }
 }
+
+
+/* ─────────────── FUSE 扫描查询通道（nsp_fs_query） ───────────────
+ *
+ * 对应 FUSE-EVENTS.md v5 的接口 B：把「应用请求扫描的路径」交给 fuse_daemon，用它的规则做
+ * 权威翻译（规则含变量/通配/多层作用域，MPM 本地复刻必然漂移）。协议：
+ *   AF_UNIX / SOCK_SEQPACKET / 抽象命名空间 nsp_fs_query，一问一答，单帧 ≤1KB。
+ *   请求 {cmd:QUERY, v:1, spath:<绝对存储视图路径>, uid:<发起应用>, seq:N}
+ *   响应 {v,seq,ok,exists,denied,reason,spath,rpath,vol}；拥塞时 {v,seq,busy:1}
+ *
+ * 三条硬约束（v5 §4.3 / §5）：
+ *  - 每线程一条连接（daemon 侧 accept 上限 8）：懒建，超时/出错即断开，下次调用重连；
+ *  - send 必须带 MSG_NOSIGNAL：对端已关闭时 SIGPIPE 会直接杀掉 MediaProvider 进程；
+ *  - 2ms 预算：poll 超时立刻放弃并断开连接 —— 否则迟到的响应会被下一次请求读成自己的
+ *    结果（seq 校验是第二道保险）。
+ */
+
+#define QUERY_SOCKET "nsp_fs_query"
+#define QUERY_REQ_MAX 1024
+#define QUERY_RESP_MAX 1024
+#define QUERY_BACKOFF_MIN_MS 100
+#define QUERY_BACKOFF_MAX_MS 2000
+
+/* 线程内状态：连接、退避、seq。MediaProvider 的 binder 线程池是固定的一批线程，
+ * 每线程持有一条查询连接即可（daemon 侧上限 8 条连接，超出会回 busy=1）。 */
+static __thread int t_query_fd = -1;
+static __thread int64_t t_query_backoff_until_ms = 0;
+static __thread int t_query_backoff_ms = 0;
+static __thread uint64_t t_query_seq = 0;
+
+static int64_t nsp_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void nsp_query_close(void) {
+    if (t_query_fd >= 0) {
+        close(t_query_fd);
+        t_query_fd = -1;
+    }
+}
+
+static int nsp_query_connect(void) {
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    const char *name = QUERY_SOCKET;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name, strlen(name));
+    socklen_t len = (socklen_t) (offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
+    if (connect(fd, (struct sockaddr *) &addr, len) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* 路径里出现引号/反斜杠/控制字符时请求会变成非法 JSON —— 先转义再拼。 */
+static int nsp_json_escape(char *dst, size_t cap, const char *src) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *) src; *p; p++) {
+        unsigned char c = *p;
+        const char *esc = NULL;
+        char tmp[8];
+        switch (c) {
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    snprintf(tmp, sizeof tmp, "\\u%04x", c);
+                    esc = tmp;
+                }
+        }
+        size_t need = esc ? strlen(esc) : 1;
+        if (n + need + 1 > cap) return -1;
+        if (esc) {
+            memcpy(dst + n, esc, need);
+            n += need;
+        } else {
+            dst[n++] = (char) c;
+        }
+    }
+    dst[n] = '\0';
+    return (int) n;
+}
+
+JNIEXPORT jstring JNICALL
+Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
+        JNIEnv *env, jclass clazz, jstring jspath, jint uid, jint timeout_ms) {
+    (void) clazz;
+    if (jspath == NULL) return NULL;
+    const char *spath = (*env)->GetStringUTFChars(env, jspath, NULL);
+    if (spath == NULL) return NULL;
+
+    jstring result = NULL;
+    char req[QUERY_REQ_MAX];
+    char esc[QUERY_REQ_MAX / 2];
+    char resp[QUERY_RESP_MAX];
+
+    int64_t now = nsp_now_ms();
+    if (now < t_query_backoff_until_ms) goto done;
+    if (nsp_json_escape(esc, sizeof esc, spath) < 0) goto done;
+
+    if (t_query_fd < 0) {
+        t_query_fd = nsp_query_connect();
+        if (t_query_fd < 0) {
+            /* 连不上（daemon 未启动 / 开关关闭 / 白名单拒绝）：指数退避，期间直接走本地降级 */
+            t_query_backoff_ms = t_query_backoff_ms <= 0
+                                 ? QUERY_BACKOFF_MIN_MS
+                                 : (t_query_backoff_ms * 2 > QUERY_BACKOFF_MAX_MS
+                                    ? QUERY_BACKOFF_MAX_MS : t_query_backoff_ms * 2);
+            t_query_backoff_until_ms = now + t_query_backoff_ms;
+            LOGD("query: connect failed, backoff %d ms", t_query_backoff_ms);
+            goto done;
+        }
+        t_query_backoff_ms = 0;
+        t_query_backoff_until_ms = 0;
+    }
+
+    unsigned long long seq = ++t_query_seq;
+    int len = snprintf(req, sizeof req,
+                       "{\"cmd\":\"QUERY\",\"v\":1,\"spath\":\"%s\",\"uid\":%d,\"seq\":%llu}\n",
+                       esc, (int) uid, seq);
+    if (len <= 0 || len >= (int) sizeof req) {
+        nsp_query_close();
+        goto done;
+    }
+    if (send(t_query_fd, req, (size_t) len, MSG_NOSIGNAL) != len) {
+        LOGD("query: send failed: %s", strerror(errno));
+        nsp_query_close();
+        goto done;
+    }
+
+    struct pollfd p = { .fd = t_query_fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&p, 1, timeout_ms > 0 ? timeout_ms : 2);
+    if (pr <= 0) {
+        /* 超时必须断开：迟到的响应会让下一条请求读错结果 */
+        LOGD("query: poll timeout (%d ms)", timeout_ms);
+        nsp_query_close();
+        goto done;
+    }
+
+    ssize_t r = recv(t_query_fd, resp, sizeof resp - 1, 0);
+    if (r <= 0) {
+        LOGD("query: recv failed: %s", strerror(errno));
+        nsp_query_close();
+        goto done;
+    }
+    resp[r] = '\0';
+
+    /* seq 回显校验：不匹配说明读到的是上一次超时请求的响应 */
+    char seq_pat[40];
+    snprintf(seq_pat, sizeof seq_pat, "\"seq\":%llu", seq);
+    if (strstr(resp, seq_pat) == NULL) {
+        LOGD("query: seq mismatch, dropping connection");
+        nsp_query_close();
+        goto done;
+    }
+    result = (*env)->NewStringUTF(env, resp);
+
+done:
+    (*env)->ReleaseStringUTFChars(env, jspath, spath);
+    return result;
+}

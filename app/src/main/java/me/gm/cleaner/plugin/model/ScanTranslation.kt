@@ -39,6 +39,21 @@ object ScanTranslation {
     /** 命中重定向且目标存在：扫描真实路径。 */
     const val REASON_REDIRECT = "redirect"
 
+    /** 本次是本地规则降级的结果（前缀，后接具体原因，如 fallback_local:redirect）。 */
+    const val REASON_FALLBACK_LOCAL = "fallback_local"
+
+    /** daemon 明确表示「不认识该路径 / 无规则」（ok=0）。 */
+    const val REASON_NO_RULE = "no_rule"
+
+    /** daemon 判定该 uid 访问不到（RO / hide / isolation / sandbox）。 */
+    const val REASON_DENIED = "denied"
+
+    /** daemon 查询队列拥塞（busy=1），本次未作答。 */
+    const val REASON_BUSY = "busy"
+
+    /** 按 daemon 的权威翻译改写（spath 才是真实位置）。 */
+    const val REASON_QUERY_REDIRECT = "query_redirect"
+
     /**
      * 改写决策。
      *
@@ -69,5 +84,23 @@ object ScanTranslation {
 
         !targetExists -> Decision(original, false, REASON_MISSING_TARGET)
         else -> Decision(translated, true, REASON_REDIRECT)
+    }
+
+    /**
+     * 用 daemon 的权威结果决策（FUSE-EVENTS.md v5 §4 的响应表）。
+     *
+     * 注意 busy=1 不该走到这里 —— 调用方应当先降级到本地规则；这里保留分支只是防御，
+     * 语义上「没有答案」绝不能当成「不需要改写」以外的任何东西。
+     */
+    fun decideWithQuery(original: String, query: FuseQueryResult): Decision = when {
+        original.isBlank() -> Decision(original, false, REASON_PASSTHROUGH)
+        query.busy -> Decision(original, false, REASON_BUSY)
+        !query.ok -> Decision(original, false, REASON_NO_RULE)
+        query.denied -> Decision(original, false, REASON_DENIED)
+        !query.exists -> Decision(original, false, REASON_MISSING_TARGET)
+        query.spath.isNullOrBlank() || query.spath == original ->
+            Decision(original, false, REASON_PASSTHROUGH)
+
+        else -> Decision(query.spath!!, true, REASON_QUERY_REDIRECT)
     }
 }

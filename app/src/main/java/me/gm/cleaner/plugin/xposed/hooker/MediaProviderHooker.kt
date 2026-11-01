@@ -331,6 +331,45 @@ interface MediaProviderHooker {
             }
         }
 
+    /**
+     * 调用方 uid（QUERY 请求的主体：发起 scan_file 的应用，**不是** MediaProvider 自己的 uid）。
+     *
+     * 取值顺序与 [callingPackage] 同源：`MediaProvider.CallingIdentity` 的 getUid() → 字段 uid →
+     * `Binder.getCallingUid()`（只在非 FUSE 线程可信：FUSE 线程上没有 binder 调用者）。
+     * 取不到返回 -1，调用方应跳过 QUERY、直接走本地规则。
+     */
+    val XposedInterface.Chain.callingUid: Int
+        get() {
+            ensureMediaProvider()
+            val thisObj = thisObject ?: return -1
+            try {
+                val field = findFieldUp(thisObj.javaClass, "mCallingIdentity")
+                if (field != null) {
+                    val identity = (field.get(thisObj) as? ThreadLocal<*>)?.get()
+                    if (identity != null) {
+                        // Android 16 的 LocalCallingIdentity 只有字段 uid；旧版本是 getUid()。
+                        // 这里**不能**用 findMethodUp/findFieldUp 试探：它们不命中会打 ERROR，
+                        // 而 scan_file 每次都会走这里，等于给热路径加日志噪音。
+                        findFieldUp(identity.javaClass, "uid")?.let {
+                            return it.getInt(identity)
+                        }
+                        identity.javaClass.methods.firstOrNull {
+                            it.name == "getUid" && it.parameterCount == 0
+                        }?.let {
+                            return it.invoke(identity) as? Int ?: -1
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (L.isDebug) dlog("callingUid via identity failed: $t")
+            }
+            return try {
+                if (isFuseThread) -1 else android.os.Binder.getCallingUid()
+            } catch (t: Throwable) {
+                -1
+            }
+        }
+
     val XposedInterface.Chain.isCallingPackageAllowedHidden: Boolean
         get() {
             ensureMediaProvider()

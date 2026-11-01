@@ -226,6 +226,10 @@ class BinderViewModel @Inject constructor(
     fun getRemoteConfigLogs(): String? =
         serviceCall("getRemoteConfigLogs") { getRemoteConfigLogs() }
 
+    /** FUSE 扫描查询通道状态（JSON）：可用性 / 冷却剩余 / 各类计数。 */
+    fun getScanQueryStatus(): String? =
+        serviceCall("getScanQueryStatus") { getScanQueryStatus() }
+
     /**
      * 读取用量记录存储状态（JSON）。
      *

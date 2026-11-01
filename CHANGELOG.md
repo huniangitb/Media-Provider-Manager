@@ -30,6 +30,18 @@
 - 决策顺序固定：只读优先（拒绝即无文件可扫）→ 未命中重定向原样透传 → 目标不存在原样透传（不伪造成功）→ 命中且存在才改写；决策表由 `ScanTranslationTest` 覆盖。
 - fail-open：拿不到服务、规则解析异常、调用方是系统（MediaProvider 自身扫描）或在 FUSE 线程上时，一律原样透传。
 - 设置页新增「改写媒体扫描路径」开关（默认开启）。本地规则只是降级路径：等 Fuse-Proxy 的 `nsp_fs_query` 上线后，翻译改由 daemon 权威裁定（见 `FUSE-EVENTS.md` v5 与 `FUSE-EVENTS-REVIEW.md`）。
+
+### FUSE 查询通道接入（FUSE 联动 P2b）
+
+- `scan_file` 的路径翻译改为**先问 Fuse-Proxy daemon**（`nsp_fs_query`，AF_UNIX/SEQPACKET 抽象命名空间）：规则含变量、通配与多层作用域，daemon 是唯一真相源；本地规则只作为通道不可用时的降级路径。
+- native 客户端（`nsp_bridge.c` 的 `nativeQuery`）：每线程一条连接、2ms 超时、`MSG_NOSIGNAL`（对端已关闭时 SIGPIPE 会杀掉 MediaProvider 进程）、超时即断开（迟到的响应会被下一次请求读成自己的结果）、`seq` 回显校验、断线指数退避 100ms→2s（退避期内直接降级，不阻塞扫描）。
+- 熔断：连续 5 次超时 / 连不上 / 坏响应后 30 秒内直接走本地规则；`ok=0`、`denied=1`、`busy=1` 都是 daemon 正常作答，**不计入**熔断（否则「没有规则的路径」会把通道熔断掉），冷却结束自动试探恢复。
+- 决策表按 daemon 响应分流：通道不可用 / `busy` → 本地降级；`ok=0` → 原样透传；`denied=1` → 不扫只记录；`exists=0` → 原样透传；`exists=1` → 扫 `spath`。
+- 调用方 uid 取自 `MediaProvider.mCallingIdentity`（与 `callingPackage` 同源），FUSE 线程上不取 `Binder.getCallingUid()`；取不到 uid 就跳过 QUERY 直接走本地规则。
+- 设置页新增「FUSE 查询通道」状态行（可用 / 已降级剩余秒数），并新增 AIDL `getScanQueryStatus()` 暴露通道计数与冷却状态。
+- 真机验证（OPD2404 / Android 16 / Fuse-Proxy P1 在场）：daemon 侧临时加 `[com.android.shell] REDIRECT /Pictures /DCIM/QueryTest` 后，`content call --method scan_file /storage/emulated/0/Pictures/q1.jpg` 日志为 `scan_file rewrite(query_redirect)`，媒体行落在 `_data=/storage/emulated/0/DCIM/QueryTest/q1.jpg`；无规则路径为 `passthrough(missing)`（证明由 daemon 作答而非本地兜底）；测试规则与文件已清理。
+- 单测：`ScanTranslationQueryTest`（8 例决策表）+ `ScanQueryClientTest`（7 例熔断 / 降级语义）。
+
 ### 用量记录
 
 - 有界存储：表结构升级到 v4（`UsageRecord` + `RecordMaintenance`），记录按「应用 + 媒体集合 + 过滤状态 + 1 分钟窗口」聚合计数，明细只保留一次采样（≤16 条 / 8 KiB）。

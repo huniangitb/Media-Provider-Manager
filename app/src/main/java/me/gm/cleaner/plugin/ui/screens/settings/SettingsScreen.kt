@@ -59,6 +59,7 @@ import org.json.JSONObject
 @Composable
 fun SettingsScreen(
     rootSpJson: String?,
+    scanQueryStatus: String?,
     onOpenDrawer: () -> Unit,
     onTemplatesClick: () -> Unit,
     onRemoteConfigClick: () -> Unit,
@@ -91,6 +92,15 @@ fun SettingsScreen(
         )
     }
     var rateLimitDialog by remember { mutableStateOf(false) }
+    // FUSE 查询通道状态（P2b）：只在设置页展示可用/降级，具体计数留给日志与诊断
+    val scanQueryAvailable = remember(scanQueryStatus) {
+        runCatching { JSONObject(scanQueryStatus ?: "").optBoolean("available", false) }.getOrDefault(false)
+    }
+    val scanQueryCooldownSeconds = remember(scanQueryStatus) {
+        runCatching {
+            (JSONObject(scanQueryStatus ?: "").optLong("cooldownRemainingMs", 0L) / 1000L).toInt()
+        }.getOrDefault(0)
+    }
     // 四个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
     val persistRootSettings: () -> Unit = {
         val updated = JSONObject(prefs.toString())
@@ -187,6 +197,24 @@ fun SettingsScreen(
                                 scanRedirect = newValue
                                 persistRootSettings()
                             },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsValueItem(
+                            title = stringResource(R.string.scan_query_status_title),
+                            summary = stringResource(R.string.scan_query_status_summary),
+                            value = when {
+                                scanQueryStatus == null ->
+                                    stringResource(R.string.scan_query_status_unknown)
+
+                                scanQueryAvailable ->
+                                    stringResource(R.string.scan_query_status_available)
+
+                                else -> stringResource(
+                                    R.string.scan_query_status_degraded,
+                                    scanQueryCooldownSeconds,
+                                )
+                            },
+                            onClick = {},
                         )
                     }
                 }

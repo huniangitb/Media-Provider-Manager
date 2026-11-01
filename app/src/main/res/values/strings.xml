@@ -240,6 +240,11 @@
     <string name="remote_auto_sync_off">Disabled (manual pull)</string>
     <string name="scan_redirect_title">Rewrite media scan path</string>
     <string name="scan_redirect_summary">When an app asks the scanner for a redirected path, scan the real file so it appears in the gallery right away. Uses local rules until Fuse-Proxy is available.</string>
+    <string name="scan_query_status_title">FUSE query channel</string>
+    <string name="scan_query_status_summary">Authoritative path translation from the FUSE daemon (nsp_fs_query). Falls back to local rules while unavailable.</string>
+    <string name="scan_query_status_available">Available</string>
+    <string name="scan_query_status_degraded">Degraded (%1$d s)</string>
+    <string name="scan_query_status_unknown">Unknown</string>
     <string name="usage_counts_hint">Counts come from retained usage records (up to 7 days). Recording may have been off or cleared, so they are not complete totals.</string>
     <string name="record_policy_summary">Keeps up to 7 days, 5,000 groups and a 64 MiB log database after legacy cleanup. This list shows the latest 500 groups. Diagnostic samples are not a complete audit.</string>
     <string name="record_clear_explanation">Hide all saved history immediately and reclaim its storage gradually in the background. Old history will not be imported again. Media files and filtering rules are not deleted.</string>

@@ -45,4 +45,7 @@ interface IManagerService {
 
     /** 读取本地 rule 配置（不合并远程），返回 JSON 字符串 */
     String readRuleSp() = 45;
+
+    /** FUSE 扫描查询通道状态（JSON：available / cooldownRemainingMs / queries / answered / denied / busy / failures / lastReason） */
+    String getScanQueryStatus() = 46;
 }

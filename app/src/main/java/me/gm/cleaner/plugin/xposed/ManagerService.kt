@@ -41,6 +41,7 @@ import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.recording.RecordWriter
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
+import me.gm.cleaner.plugin.xposed.hooker.ScanQueryClient
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -91,6 +92,17 @@ class ManagerService : IManagerService.Stub() {
         L.e("ManagerService", "Invalid '$SCAN_REDIRECT_PREFERENCE_KEY' preference, using default", t)
         true
     }
+
+    /**
+     * FUSE 扫描查询通道（P2b）的客户端：每 generation 一个，带熔断与统计。
+     *
+     * 放在服务里是因为它要跨 hook 调用共享熔断状态；通道本身是每线程一条连接（native 侧），
+     * 这里只做「能不能问、问到了怎么解释」。
+     */
+    val scanQuery = ScanQueryClient()
+
+    /** 设置页/诊断用的通道状态（JSON）：可用性、冷却剩余、各类计数。 */
+    fun scanQueryStatusJson(): String = scanQuery.statusJson()
 
     // ==================== 查询熔断配置 ====================
 
@@ -568,6 +580,11 @@ class ManagerService : IManagerService.Stub() {
     override fun getRemoteConfigLogs(): String? {
         enforceCallerPermission()
         return RemoteConfigLogBuffer.toJson(100)
+    }
+
+    override fun getScanQueryStatus(): String {
+        enforceCallerPermission()
+        return scanQueryStatusJson()
     }
 
     /**

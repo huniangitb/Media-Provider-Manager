@@ -127,6 +127,8 @@ dependencies {
 
     testImplementation libs.junit
     testImplementation libs.libxposed.api
+    // 单测里 org.json 是 android.jar 的桩（所有方法返回默认值），解析类测试需要真实现
+testImplementation 'org.json:json:20260814'
 
     debugImplementation libs.leakcanary.android
 }
