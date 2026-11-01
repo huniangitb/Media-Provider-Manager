@@ -49,9 +49,16 @@
 
 - 远程配置自动同步改为**可选开启**（设置页「远程自动同步」开关，默认关闭）：开启后通过订阅自动接收配置推送，关闭时仅保留「立即拉取」手动更新；开关改动即时生效（写回 root 偏好即启动/停止订阅，无需重启 MediaProvider），已拉取的远程配置在关闭后仍保留在本地缓存。
 
+### libxposed API 规范与热加载
+
+- hook 全部带上 **id**（`setId`）并显式声明 `ExceptionMode.PROTECTIVE`：hooker 自己抛异常时由框架记录并按「没有这个 hook」继续，调用方不会崩。
+- **支持模块热加载**（`module.prop` 开启 `autoHotReload=true`，应用更新即触发）：`onHotReloading` 先退休旧 generation 的后台线程 / 文件句柄（`ManagerService.close()`），`onHotReloaded` 按 hook id 用 `HookHandle.replaceHook` **原子替换**成新代码的 hooker。因为包生命周期回调不会重放，`attachInfo` 不会再来一次，热加载后必须靠替换接管。
+- `ManagerService` 改为**惰性持有**（`ServiceHolder`）：热加载后新代码拿不到旧 generation 的实例（classloader 不同），首次拦截时按 provider 的 `Context` 重建服务，规则从磁盘配置恢复。
+
 ### 构建与质量
 
 - 修复 22 个既有 Android Lint error（`lintDebug` 此前一直是红的）：日志级别闸门改名去掉 `LogTagMismatch` 误报、Compose 里的资源读取提到组合期（`stringResource` / `LocalResources`）、Xposed 必需的 `attachInfo` 反射显式抑制并注明理由。
+- 模块加载时记录框架能力（`apiVersion` / 框架名与版本，debug 日志）：hook id 与热加载要求 API 102，排查时一眼能看出框架支持到哪（实测 OPD2404 / LSPosed 2.2.1 为 API 102，热加载全程可用）。
 - 单元测试增至 118 项（新增配置兼容 12 例、逐行路径映射 6 例、反向重定向映射 3 例）。
 
 ### 稳定性修复

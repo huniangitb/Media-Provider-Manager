@@ -26,6 +26,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.provider.MediaStore
+import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import me.gm.cleaner.plugin.BuildConfig
@@ -39,7 +40,25 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class XposedInit : XposedModule() {
 
-    private var service: ManagerService? = null
+    /**
+     * 本 generation 的 ManagerService 持有者。
+     * 热加载后新代码拿不到旧 generation 的实例（classloader 不同），只能惰性重建，
+     * 所以 hooker 一律通过它取服务，而不是在安装 hook 时就把实例塞进构造参数。
+     */
+    private val services = ServiceHolder { context -> createManagerService(context) }
+
+    /** hook id：热加载时靠它把旧 hook 原子替换成新代码的 hooker */
+    private object HookIds {
+        const val ATTACH_INFO = "attachInfo"
+        const val QUERY_INTERNAL = "queryInternal"
+        const val INSERT_FILE = "insertFile"
+        const val DELETE_INTERNAL = "deleteInternal"
+        const val FILE_MKDIR = "file.mkdir"
+        const val FILE_MKDIRS = "file.mkdirs"
+    }
+
+    /** 本 generation 安装的 hook 句柄（热加载时由框架交给新代码，这里保留用于诊断/卸载） */
+    private val installedHandles = java.util.concurrent.CopyOnWriteArrayList<XposedInterface.HookHandle>()
 
     /** attachInfo 可能被多次调用（多 authority / 重复 attach），只允许安装一次业务 hook */
     private val mediaProviderHooksInstalled = AtomicBoolean(false)
@@ -47,7 +66,13 @@ class XposedInit : XposedModule() {
     @Throws(Throwable::class)
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         super.onModuleLoaded(param)
-        L.d("Module loaded: process=${param.processName}, isSystemServer=${param.isSystemServer}")
+        // 记录框架能力：hook id / 热加载都要求 API 102，排查时一眼能看出来框架到底支持到哪
+        L.d(
+            "Module loaded: process=" + param.processName +
+                ", isSystemServer=" + param.isSystemServer +
+                ", apiVersion=" + getApiVersion() +
+                ", framework=" + frameworkName + " " + frameworkVersion,
+        )
     }
 
     /**
@@ -132,47 +157,122 @@ class XposedInit : XposedModule() {
             }
             attachInfoMethod.isAccessible = true
 
-            hook(attachInfoMethod).intercept { chain ->
-                val providerInfo = chain.getArg(1) as ProviderInfo
-
-                // 按 authority 分流：MediaStore authority → 安装 MediaProvider 业务 hook
-                // downloads authority → 安装 DownloadManager File.mkdir hook
-                when (providerInfo.authority) {
-                    MediaStore.AUTHORITY,
-                    "media",
-                    "com.android.providers.media.module",
-                    "com.google.android.providers.media.module" -> {
-                        val thisObj = chain.getThisObject()
-                        if (thisObj == null) {
-                            L.e("attachInfo hook: thisObject is null, cannot install hooks")
-                            return@intercept chain.proceed()
-                        }
-                        val context = chain.getArg(0) as Context
-                        L.e("MediaProvider.attachInfo called, authority=${providerInfo.authority}, installing hooks")
-                        try {
-                            // 用 chain.getThisObject().javaClass 获取 MediaProvider.class，
-                            // 不需要 Class.forName，避免 classLoader 问题
-                            onMediaProviderLoaded(thisObj.javaClass, context)
-                        } catch (t: Throwable) {
-                            L.e("Error installing MediaProvider hooks", t)
-                        }
-                    }
-
-                    "downloads" -> {
-                        L.d("DownloadManager.attachInfo called, authority=downloads")
-                    }
-
-                    else -> {
-                        // 其他 provider 放行
-                    }
-                }
-
-                // 执行原始 attachInfo
-                chain.proceed()
-            }
+            // setId：热加载时新 generation 能按 id 原子替换这个 hook（attachInfo 不会重放）
+            installHook(attachInfoMethod, HookIds.ATTACH_INFO, attachInfoHooker())
             L.d("Hooked ContentProvider.attachInfo")
         } catch (t: Throwable) {
             L.e("Error hooking ContentProvider.attachInfo", t)
+        }
+    }
+
+    /**
+     * attachInfo 的拦截器。
+     *
+     * 单独抽出来是为了热加载：新 generation 通过 [onHotReloaded] 用同一个 hook id 原子替换掉
+     * 旧 generation 的这个 hooker（attachInfo 本身不会再被调用）。
+     */
+    private fun attachInfoHooker(): XposedInterface.Hooker = XposedInterface.Hooker { chain ->
+        val providerInfo = chain.getArg(1) as ProviderInfo
+
+        // 按 authority 分流：MediaStore authority → 安装 MediaProvider 业务 hook
+        // downloads authority → 安装 DownloadManager File.mkdir hook
+        when (providerInfo.authority) {
+            MediaStore.AUTHORITY,
+            "media",
+            "com.android.providers.media.module",
+            "com.google.android.providers.media.module" -> {
+                val thisObj = chain.getThisObject()
+                if (thisObj == null) {
+                    L.e("attachInfo hook: thisObject is null, cannot install hooks")
+                    return@Hooker chain.proceed()
+                }
+                val context = chain.getArg(0) as Context
+                L.d("MediaProvider.attachInfo called, authority=" + providerInfo.authority)
+                try {
+                    // 用 chain.getThisObject().javaClass 获取 MediaProvider.class，
+                    // 不需要 Class.forName，避免 classLoader 问题
+                    onMediaProviderLoaded(thisObj.javaClass, context)
+                } catch (t: Throwable) {
+                    L.e("Error installing MediaProvider hooks", t)
+                }
+            }
+
+            "downloads" -> {
+                L.d("DownloadManager.attachInfo called, authority=downloads")
+            }
+
+            else -> {
+                // 其他 provider 放行
+            }
+        }
+
+        // 执行原始 attachInfo
+        chain.proceed()
+    }
+
+    /**
+     * 建一个 MediaProvider 进程内的 [ManagerService]。
+     *
+     * 抽成工厂是为了让 [services] 能在热加载后按新代码重建：新 generation 拿不到旧实例
+     * （classloader 不同），但配置文件都在磁盘上，重建即可恢复全部规则。
+     */
+    private fun createManagerService(context: Context): ManagerService {
+        val mgr = ManagerService()
+        mgr.classLoader = context.classLoader
+        mgr.onCreate(context)
+        mgr.resources = try {
+            val moduleAppInfo = getModuleApplicationInfo()
+            context.packageManager.getResourcesForApplication(moduleAppInfo)
+        } catch (t: Throwable) {
+            L.e("Could not get module Resources, trying module package name", t)
+            context.packageManager.getResourcesForApplication(BuildConfig.APPLICATION_ID)
+        }
+        return mgr
+    }
+
+    /**
+     * 热加载第一阶段：旧代码必须退休自己占用的资源。
+     *
+     * 返回 true 表示允许这次热加载。必须在这里停掉后台线程与文件句柄，
+     * 否则旧 generation 的 worker 会继续跑旧逻辑（框架不会替我们 dlclose / 停线程）。
+     */
+    override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        L.d("Hot reloading: retiring the previous generation")
+        return try {
+            services.shutdown()
+            mediaProviderHooksInstalled.set(false)
+            installedHandles.clear()
+            true
+        } catch (t: Throwable) {
+            L.e("onHotReloading failed, refusing the reload", t)
+            false
+        }
+    }
+
+    /**
+     * 热加载第二阶段：新代码接管旧的 hook。
+     *
+     * 包生命周期回调不会重放，所以必须在这里把旧句柄换成新 generation 的 hooker：
+     * 不换 = hook 仍在跑旧代码（引用旧 classloader 的实例，内存也回收不掉）。
+     * 替换是原子的（同一 executable + id），in-flight 调用不受影响。
+     */
+    override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
+        L.d("Hot reloaded: taking over " + param.oldHookHandles.size + " hook(s)")
+        for (handle in param.oldHookHandles) {
+            val id = handle.id ?: continue
+            val hooker: XposedInterface.Hooker = when {
+                id == HookIds.ATTACH_INFO -> attachInfoHooker()
+                id.startsWith(HookIds.QUERY_INTERNAL) -> QueryHooker(services)
+                id.startsWith(HookIds.INSERT_FILE) -> InsertHooker(services)
+                id.startsWith(HookIds.DELETE_INTERNAL) -> DeleteHooker(services)
+                id == HookIds.FILE_MKDIR || id == HookIds.FILE_MKDIRS -> FileHooker()
+                else -> continue
+            }
+            try {
+                installedHandles += handle.replaceHook(hooker)
+            } catch (t: Throwable) {
+                L.e("Failed to replace hook " + id + " during hot reload", t)
+            }
         }
     }
 
@@ -189,27 +289,14 @@ class XposedInit : XposedModule() {
     private fun onMediaProviderLoaded(mediaProvider: Class<*>, context: Context) {
         // 幂等：重复 attach 不再重复安装 hook（否则同一个调用会被拦截多次）
         if (!mediaProviderHooksInstalled.compareAndSet(false, true)) {
-            L.e("MediaProviderLoaded", "Hooks already installed, skipping duplicate init")
+            L.d("MediaProviderLoaded", "Hooks already installed, skipping duplicate init")
             return
         }
-        L.e("MediaProviderLoaded: loaded ${mediaProvider.name}")
 
-        // 用 MediaProvider 类自身的 classLoader
-        val classLoader = mediaProvider.classLoader
-
-        // Initialize ManagerService
-        val mgr = ManagerService()
-        mgr.classLoader = classLoader
-        mgr.onCreate(context)
-        mgr.resources = try {
-            val moduleAppInfo = getModuleApplicationInfo()
-            context.packageManager.getResourcesForApplication(moduleAppInfo)
-        } catch (t: Throwable) {
-            L.e("Could not get module Resources, trying module package name", t)
-            context.packageManager.getResourcesForApplication(BuildConfig.APPLICATION_ID)
-        }
-        service = mgr
-        L.e("MediaProviderLoaded", "ManagerService initialized")
+        // 服务在 attachInfo 阶段就建好：失败要立刻暴露，而不是等到第一次拦截。
+        // 注意此时 provider.context 还没赋值（hook 在 attachInfo 之前），只能用 attachInfo 的入参 context。
+        services.get(context)
+        L.d("MediaProviderLoaded", "ManagerService initialized for " + mediaProvider.name)
 
         // hook 业务方法：遍历类继承链每层 declaredMethods，**先校验参数签名再 hook**。
         // 只按方法名 hook 会在签名不同的 ROM 上把 hooker 挂到参数布局不符的重载上，
@@ -228,27 +315,27 @@ class XposedInit : XposedModule() {
                 for (method in c.declaredMethods) {
                     when (method.name) {
                         "queryInternal" -> if (isQueryInternalSignature(method.parameterTypes)) {
-                            if (tryHook(method, QueryHooker(mgr))) {
+                            if (tryHook(method, HookIds.QUERY_INTERNAL, QueryHooker(services))) {
                                 hookedQuery++
-                                L.e("MediaProviderLoaded", "Hooked queryInternal: ${method.toGenericString()}")
+                                L.d("MediaProviderLoaded", "Hooked queryInternal: " + method.toGenericString())
                             }
                         } else {
                             skippedQuery++
                         }
 
                         "insertFile" -> if (isInsertFileSignature(method.parameterTypes)) {
-                            if (tryHook(method, InsertHooker(mgr))) {
+                            if (tryHook(method, HookIds.INSERT_FILE, InsertHooker(services))) {
                                 hookedInsert++
-                                L.e("MediaProviderLoaded", "Hooked insertFile: ${method.toGenericString()}")
+                                L.d("MediaProviderLoaded", "Hooked insertFile: " + method.toGenericString())
                             }
                         } else {
                             skippedInsert++
                         }
 
                         "deleteInternal" -> if (isDeleteInternalSignature(method.parameterTypes)) {
-                            if (tryHook(method, DeleteHooker(mgr))) {
+                            if (tryHook(method, HookIds.DELETE_INTERNAL, DeleteHooker(services))) {
                                 hookedDelete++
-                                L.e("MediaProviderLoaded", "Hooked deleteInternal: ${method.toGenericString()}")
+                                L.d("MediaProviderLoaded", "Hooked deleteInternal: " + method.toGenericString())
                             }
                         } else {
                             skippedDelete++
@@ -257,7 +344,7 @@ class XposedInit : XposedModule() {
                 }
                 c = c.superclass
             }
-            L.e(
+            L.d(
                 "MediaProviderLoaded",
                 "Hook installation summary: queryInternal=$hookedQuery (skipped $skippedQuery), " +
                     "insertFile=$hookedInsert (skipped $skippedInsert), " +
@@ -278,16 +365,42 @@ class XposedInit : XposedModule() {
         }
     }
 
-    /** 单个重载 hook 失败不应影响其它重载 */
+    /**
+     * 单个重载 hook 失败不应影响其它重载。
+     *
+     * 每个 hook 都带 id：热加载时新 generation 用同一个 id 原子替换（[onHotReloaded]），
+     * 目标是同一个 executable + id，不需要再靠反射重新找方法。
+     */
     private fun tryHook(
         method: java.lang.reflect.Method,
-        hooker: io.github.libxposed.api.XposedInterface.Hooker,
+        id: String,
+        hooker: XposedInterface.Hooker,
     ): Boolean = try {
-        hook(method).intercept(hooker)
+        installHook(method, id + "#" + method.toGenericString(), hooker)
         true
     } catch (t: Throwable) {
-        L.e("MediaProviderLoaded", "Failed to hook ${method.toGenericString()}", t)
+        L.e("MediaProviderLoaded", "Failed to hook " + method.toGenericString(), t)
         false
+    }
+
+    /**
+     * 安装单个 hook（统一处理 id、异常模式与句柄登记）。
+     *
+     * hook id 与「按 id 原子替换」都是 API 102 才有的能力：低版本框架上退回不带 id 的普通
+     * hook（此时框架也不会回调热加载，行为与旧版本一致），保持 minApiVersion=101 的兼容性。
+     */
+    private fun installHook(
+        executable: java.lang.reflect.Executable,
+        id: String,
+        hooker: XposedInterface.Hooker,
+    ): XposedInterface.HookHandle {
+        val builder = hook(executable)
+            // 官方推荐：hooker 自己抛异常时不要让调用方崩溃，按「没有这个 hook」继续
+            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+        if (getApiVersion() >= XposedInterface.API_102) {
+            builder.setId(id)
+        }
+        return builder.intercept(hooker).also { installedHandles += it }
     }
 
     /**
@@ -350,11 +463,11 @@ class XposedInit : XposedModule() {
         val fileClass = File::class.java
         try {
             val mkdir = fileClass.getDeclaredMethod("mkdir")
-            hook(mkdir).intercept(FileHooker())
+            installHook(mkdir, HookIds.FILE_MKDIR, FileHooker())
             L.d("Hooked File.mkdir")
 
             val mkdirs = fileClass.getDeclaredMethod("mkdirs")
-            hook(mkdirs).intercept(FileHooker())
+            installHook(mkdirs, HookIds.FILE_MKDIRS, FileHooker())
             L.d("Hooked File.mkdirs")
         } catch (t: Throwable) {
             L.e("Error hooking File operations", t)
