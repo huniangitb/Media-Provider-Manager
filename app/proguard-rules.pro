@@ -20,8 +20,12 @@
     public <init>();
 }
 
-# JNI 回调接口 —— 保留类与方法名，确保 nsp_bridge.c 中 FindClass 能定位
+# JNI 回调接口 —— 保留类与方法名，确保 nsp_bridge.c 中 FindClass/GetMethodID 能定位
 -keep class me.gm.cleaner.plugin.xposed.OnConfigUpdateListener {
+    *;
+}
+
+-keep class me.gm.cleaner.plugin.xposed.OnFuseEventListener {
     *;
 }
 
