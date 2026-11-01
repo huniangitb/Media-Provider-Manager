@@ -48,4 +48,7 @@ interface IManagerService {
 
     /** FUSE 扫描查询通道状态（JSON：available / cooldownRemainingMs / queries / answered / denied / busy / failures / lastReason） */
     String getScanQueryStatus() = 46;
+
+    /** FUSE 事件补扫状态（JSON：running / connected / events / writeDone / writeDenied / scans / dropped / cache） */
+    String getFuseEventStatus() = 47;
 }

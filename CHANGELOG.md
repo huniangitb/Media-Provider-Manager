@@ -42,6 +42,19 @@
 - 真机验证（OPD2404 / Android 16 / Fuse-Proxy P1 在场）：daemon 侧临时加 `[com.android.shell] REDIRECT /Pictures /DCIM/QueryTest` 后，`content call --method scan_file /storage/emulated/0/Pictures/q1.jpg` 日志为 `scan_file rewrite(query_redirect)`，媒体行落在 `_data=/storage/emulated/0/DCIM/QueryTest/q1.jpg`；无规则路径为 `passthrough(missing)`（证明由 daemon 作答而非本地兜底）；测试规则与文件已清理。
 - 单测：`ScanTranslationQueryTest`（8 例决策表）+ `ScanQueryClientTest`（7 例熔断 / 降级语义）。
 
+### 事件补扫（FUSE 联动 P3）
+
+- 订阅 Fuse-Proxy 的 `nsp_fs_events`：`write_done` 触发延迟补扫，解决「应用写完不自己扫描、相册要等 idle 维护（分钟级）」；`write_denied` 只记录不扫描；`ping` 用于心跳与丢帧计数。
+- native 订阅（`nsp_bridge.c`）：抽象地址 `nsp_fs_events.<pid>.<n>`，`reply` 字段必须与 bind 地址一致（否则 daemon sendto 一律 ENOTCONN）；15s 收不到任何帧就重发 SUBSCRIBE；帧按 `byte[]` 过 JNI（`NewStringUTF` 期待 modified UTF-8，会把 4 字节序列的 emoji 文件名解成替换字符）。
+- 三条线程分工：订阅线程（阻塞 poll）、解析线程（解析 → 失效缓存 → 入队）、扫描线程（去抖 → 限速 → 扫描）；native 回调只入有界队列（1024，满则丢最旧并计数），绝不阻塞。
+- 扫描按**父目录**去抖 2s（同一目录的批量写入合并成一批），持续写入最多延迟 5s；全局限速 ≤4 次/秒；待扫目录上限 256。
+- 扫描前按 P2b 的 QUERY 翻译路径（命中缓存不发通讯），`denied` / `exists=0` 直接跳过；`rename` 额外扫源父目录，让 MediaProvider 清掉旧行。
+- 新增 `ScanQueryCache`：QUERY 结果按 (uid, 路径) 缓存，`exists=1`/`denied=1` 3s、`exists=0` 1s、`busy` 不入缓存；`write_done`/`write_denied` 到达时按路径失效（rename 连源路径一起失效）。
+- 新增 `ScanOrigin`：模块自己的补扫调用 `scan_file` 前打线程标记，避免被自己的扫描改写 hook 二次翻译（不依赖调用方包名一定解析成系统包）。
+- 设置页新增「事件补扫」开关（默认开启）与「事件通道」状态行（已连接 / 等待守护进程 / 未启用 + 补扫次数）。
+- 真机验证（OPD2404 / Android 16 / Fuse-Proxy P1 在场）：经注入应用命名空间写 3 个文件 → 事件到达 → 1.95s 后一批扫完（3 次扫描间隔约 250ms），3 行全部入库；事件只对**被注入应用**的写入产生（shell/adb 直写不触发），daemon 不在时仅少一个加速器。
+- 单测 158 项（新增 `FuseEventTest` 5、`ScanQueryCacheTest` 7、`ScanDebouncerTest` 7）。
+
 ### 用量记录
 
 - 有界存储：表结构升级到 v4（`UsageRecord` + `RecordMaintenance`），记录按「应用 + 媒体集合 + 过滤状态 + 1 分钟窗口」聚合计数，明细只保留一次采样（≤16 条 / 8 KiB）。

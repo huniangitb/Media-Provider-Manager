@@ -159,7 +159,7 @@ MPM 运行在 MediaProvider 进程里，`SO_PEERCRED` 看到的是 **MediaProvid
 |---|---|---|---|
 | **P2a** ✅ | `ScanHooker`：`call` 捕获 + 内层改写 + 本地规则降级 + `ThreadLocal` 重入保护 + `isFuseThread`/系统调用方放行 + root 偏好开关（默认开）+ 设置页展示 + **归属校验设备实测** | 无 | 1~2 天（已完成：437c49d；实测归属校验不拒绝改写路径，单层 `call` hook 足够） |
 | P2b ✅ | `QUERY` 接入：native `nsp_fs_query` SEQPACKET 客户端（`connect`/`MSG_NOSIGNAL`/退避重连/每线程连接）+ 2ms 超时 + 熔断 + `spath` 改写 + `busy` 处理 | Fuse-Proxy P1（QUERY） | 已完成：`ScanQueryClient`（连续 5 次失败熔断 30s）+ `FuseQueryResult` + `ScanTranslation.decideWithQuery` + `NativeQueryBridge`/`nsp_bridge.c` 原生客户端 + 设置页状态行；真机验证 REDIRECT 由 daemon 权威裁定 |
-| P3 | 事件订阅：`FuseEventBridge`（接收线程 → 有界队列 → 消费线程 → 父目录 2s 去抖 → ≤4 次/秒）+ `write_denied` 记录 + `rename` 目录清理 | Fuse-Proxy P1（事件） | 2~3 天 |
+| P3 ✅ | 事件订阅：`FuseEventBridge`（接收线程 → 有界队列 → 消费线程 → 父目录 2s 去抖 → ≤4 次/秒）+ `write_denied` 记录 + `rename` 目录清理 | Fuse-Proxy P1（事件） | 已完成：native 阻塞订阅（15s 无帧重订、reply 用抽象地址、帧按 byte[] 过 JNI）+ ScanDebouncer（父目录去抖 / 5s 封顶 / 目录上限 256）+ ScanQueryCache（正负 TTL 分离、写事件失效）+ ScanOrigin 防自翻译；真机写入 → 1.95s 后补扫入库；批量 3 个文件合并成 1 批、间隔 250ms（4 次/秒） |
 | P4 | 真机验收（v4 §6 全部五条） | P2a/P2b/P3 | 0.5 天 |
 
 实现约定：

@@ -53,8 +53,10 @@ fun AppNavHost(
 
     // FUSE 查询通道状态（P2b）：设置页要能看出「已降级」；每次进设置页/改设置时刷新一次
     var scanQueryStatus by remember { mutableStateOf<String?>(null) }
+    var fuseEventStatus by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(rootSpJson) {
         scanQueryStatus = withContext(Dispatchers.IO) { binderViewModel.getScanQueryStatus() }
+        fuseEventStatus = withContext(Dispatchers.IO) { binderViewModel.getFuseEventStatus() }
     }
 
     // 本地模板（来自 rule 文件，不合并远程）
@@ -144,6 +146,7 @@ fun AppNavHost(
             SettingsScreen(
                 rootSpJson = rootSpJson,
                 scanQueryStatus = scanQueryStatus,
+                fuseEventStatus = fuseEventStatus,
                 onOpenDrawer = onOpenDrawer,
                 onTemplatesClick = { navController.navigate(AppRoute.Templates) },
                 onRemoteConfigClick = { navController.navigate(AppRoute.RemoteConfig) },

@@ -72,6 +72,10 @@ class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, 
         if (reentryGuard.get()) {
             return chain.proceed()
         }
+        // 模块自己的补扫（P3）：路径已经是真实路径，再翻译一次只会扫错
+        if (ScanOrigin.isSuppressed()) {
+            return chain.proceed()
+        }
 
         // 热加载后新代码不继承旧 generation 的服务：首次拦截时按 provider 的 Context 重建
         val service = try {

@@ -230,6 +230,10 @@ class BinderViewModel @Inject constructor(
     fun getScanQueryStatus(): String? =
         serviceCall("getScanQueryStatus") { getScanQueryStatus() }
 
+    /** FUSE 事件补扫状态（P3）：连接性、补扫次数、缓存命中。 */
+    fun getFuseEventStatus(): String? =
+        serviceCall("getFuseEventStatus") { getFuseEventStatus() }
+
     /**
      * 读取用量记录存储状态（JSON）。
      *

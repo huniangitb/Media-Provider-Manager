@@ -1,6 +1,6 @@
 # FUSE 事件联动 —— 跨项目接口约定（Fuse-Proxy ⇄ Media-Provider-Manager）
 
-> 状态：**接口冻结 v5**（2026-11-01；四条通道语义 + 双向红线齐备）。实现进度：Fuse-Proxy P1 已落地（daemon 侧 `nsp_fs_events`/`nsp_fs_query`）；MPM 侧 **P2a/P2b 已实现并真机验证**，P3 待做。
+> 状态：**接口冻结 v5**（2026-11-01；四条通道语义 + 双向红线齐备）。实现进度：Fuse-Proxy P1 已落地（daemon 侧 `nsp_fs_events`/`nsp_fs_query`）；MPM 侧 **P2a/P2b/P3 已实现并真机验证**，P4 待做。
 > 关联：config-broadcast.md（injector 配置广播，已接通；**只承载低频控制面**）
 > 变更：v4 → v5 补两项（`write_denied` 带 `spath`；QUERY 请求入参改为**绝对 `spath`**，消除多用户/工作资料歧义）；v3 → v4 并入 MPM 复核的四项缺口（`uid` 语义、`busy`、`src_spath`、SEQPACKET 细节）；v2 → v3 采纳了 `spath`/`vol` 字段、SEQPACKET 查询通道、线程红线、里程碑拆分（P2a/P2b）、`reason` 枚举、`exists` 缓存 TTL、RO 优先于 REDIRECT。
 
@@ -146,7 +146,7 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 | **P2a** ✅ | ScanHooker 骨架：捕获 + 内层改写 + **本地规则翻译降级** + 重入保护 + 开关/设置页 | 无（可独立先上线） | MPM（已上线 437c49d） |
 | P1 ✅ | nsp_fs_events + nsp_fs_query + write_done/write_denied（默认 OFF） | — | Fuse-Proxy（已落地） |
 | P2b ✅ | QUERY 翻译接入（2ms 超时 + 熔断 + 降级；native 每线程连接/退避重连/`MSG_NOSIGNAL`） | P1 | MPM（已实现并真机验证） |
-| P3 | 事件订阅 + 按目录去抖（2s）+ 全局限速（≤4 次/秒） | P1 | MPM |
+| P3 ✅ | 事件订阅 + 按目录去抖（2s）+ 全局限速（≤4 次/秒）+ `write_denied` 记录 + `rename` 源目录清理 + QUERY 结果缓存 | P1 | MPM（已实现并真机验证） |
 | P4 | 真机验收（§6 全部） | P2a/P2b/P3 | 双方 |
 
 > v2 曾写「P2 可独立先上线」——不成立：QUERY 依赖 P1。可独立先上的是 **P2a 的本地翻译骨架**。

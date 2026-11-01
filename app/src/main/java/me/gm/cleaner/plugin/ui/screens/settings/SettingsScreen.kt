@@ -60,6 +60,7 @@ import org.json.JSONObject
 fun SettingsScreen(
     rootSpJson: String?,
     scanQueryStatus: String?,
+    fuseEventStatus: String?,
     onOpenDrawer: () -> Unit,
     onTemplatesClick: () -> Unit,
     onRemoteConfigClick: () -> Unit,
@@ -82,6 +83,10 @@ fun SettingsScreen(
     var scanRedirect by remember(rootSpJson) {
         mutableStateOf(prefs.optBoolean(ManagerService.SCAN_REDIRECT_PREFERENCE_KEY, true))
     }
+    // 事件补扫（P3）：默认开启；关闭后不再订阅 nsp_fs_events
+    var fuseEventScan by remember(rootSpJson) {
+        mutableStateOf(prefs.optBoolean(ManagerService.FUSE_EVENT_SCAN_PREFERENCE_KEY, true))
+    }
     // 0 = 关闭熔断；键缺省时用 QueryCircuitBreaker 的默认阈值，与 hook 侧读到的一致
     var queryRateLimit by remember(rootSpJson) {
         mutableStateOf(
@@ -101,13 +106,24 @@ fun SettingsScreen(
             (JSONObject(scanQueryStatus ?: "").optLong("cooldownRemainingMs", 0L) / 1000L).toInt()
         }.getOrDefault(0)
     }
-    // 四个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
+    // 事件通道状态（P3）：只展示「连没连上 + 补扫了多少次」，明细在日志里
+    val fuseEventRunning = remember(fuseEventStatus) {
+        runCatching { JSONObject(fuseEventStatus ?: "").optBoolean("running", false) }.getOrDefault(false)
+    }
+    val fuseEventConnected = remember(fuseEventStatus) {
+        runCatching { JSONObject(fuseEventStatus ?: "").optBoolean("connected", false) }.getOrDefault(false)
+    }
+    val fuseEventScans = remember(fuseEventStatus) {
+        runCatching { JSONObject(fuseEventStatus ?: "").optInt("scans", 0) }.getOrDefault(0)
+    }
+    // 五个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
     val persistRootSettings: () -> Unit = {
         val updated = JSONObject(prefs.toString())
         updated.put("usage_record", usageRecord)
         updated.put(QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY, queryRateLimit)
         updated.put(ManagerService.REMOTE_AUTO_SYNC_PREFERENCE_KEY, remoteAutoSync)
         updated.put(ManagerService.SCAN_REDIRECT_PREFERENCE_KEY, scanRedirect)
+        updated.put(ManagerService.FUSE_EVENT_SCAN_PREFERENCE_KEY, fuseEventScan)
         onRootSettingsChange(updated.toString())
     }
 
@@ -197,6 +213,40 @@ fun SettingsScreen(
                                 scanRedirect = newValue
                                 persistRootSettings()
                             },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.fuse_event_scan_title),
+                            summary = stringResource(R.string.fuse_event_scan_summary),
+                            checked = fuseEventScan,
+                            icon = Icons.Default.Refresh,
+                            onCheckedChange = { newValue ->
+                                fuseEventScan = newValue
+                                persistRootSettings()
+                            },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsValueItem(
+                            title = stringResource(R.string.fuse_event_status_title),
+                            summary = stringResource(R.string.fuse_event_status_summary),
+                            value = when {
+                                fuseEventStatus == null ->
+                                    stringResource(R.string.fuse_event_status_unknown)
+
+                                !fuseEventRunning ->
+                                    stringResource(R.string.fuse_event_status_off)
+
+                                fuseEventConnected -> stringResource(
+                                    R.string.fuse_event_status_connected,
+                                    fuseEventScans,
+                                )
+
+                                else -> stringResource(
+                                    R.string.fuse_event_status_waiting,
+                                    fuseEventScans,
+                                )
+                            },
+                            onClick = {},
                         )
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         SettingsValueItem(

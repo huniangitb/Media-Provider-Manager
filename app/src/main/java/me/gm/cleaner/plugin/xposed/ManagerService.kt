@@ -40,6 +40,7 @@ import me.gm.cleaner.plugin.recording.RecordBuffer
 import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.recording.RecordWriter
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.hooker.FuseEventBridge
 import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import me.gm.cleaner.plugin.xposed.hooker.ScanQueryClient
 import java.io.File
@@ -103,6 +104,35 @@ class ManagerService : IManagerService.Stub() {
 
     /** 设置页/诊断用的通道状态（JSON）：可用性、冷却剩余、各类计数。 */
     fun scanQueryStatusJson(): String = scanQuery.statusJson()
+
+    /**
+     * FUSE 事件补扫开关（P3，默认开启）。
+     *
+     * 与 [scanRedirectEnabled] 是**两个**开关：扫描改写决定「应用自己扫的时候怎么翻路径」，
+     * 事件补扫决定「应用不扫的时候我们要不要替它扫」。关掉任何一个都不再订阅事件通道。
+     */
+    val fuseEventScanEnabled: Boolean get() = try {
+        rootSp.getBoolean(FUSE_EVENT_SCAN_PREFERENCE_KEY, true)
+    } catch (t: Throwable) {
+        L.e("ManagerService", "Invalid '$FUSE_EVENT_SCAN_PREFERENCE_KEY' preference, using default", t)
+        true
+    }
+
+    /**
+     * 事件补扫（P3）：订阅 \`nsp_fs_events\`，把 \`write_done\` 变成延迟扫描。
+     *
+     * 惰性创建：onCreate 时模块的 Resources 还没挂上，日志/字符串都不可用；
+     * 这里只依赖 context 与 [scanQuery]，可以安全地早建。
+     */
+    private var fuseEvents: FuseEventBridge? = null
+
+    /** 设置页/诊断用的事件通道状态（JSON）。 */
+    fun fuseEventStatusJson(): String = fuseEvents?.statusJson() ?: "{}"
+
+    /** 开关变化时立即生效（不需要重启 MediaProvider）。 */
+    fun applyFuseEventPreference() {
+        fuseEvents?.applyPreference()
+    }
 
     // ==================== 查询熔断配置 ====================
 
@@ -169,6 +199,16 @@ class ManagerService : IManagerService.Stub() {
 
         // 熔断配置来自 root 偏好；缺失或损坏时用默认值（阈值 0 = 关闭熔断）
         applyCircuitBreakerPreferences()
+
+        // 事件补扫（P3）：订阅失败只是没有加速器，扫描改写（P2a/P2b）照常工作
+        runCatching {
+            fuseEvents = FuseEventBridge(
+                context = context,
+                queryClient = scanQuery,
+                templates = { ruleSp.templates },
+                enabled = { fuseEventScanEnabled && scanRedirectEnabled },
+            ).also { it.start() }
+        }.onFailure { L.e("ManagerService", "Failed to start fuse event bridge", it) }
     }
 
     /**
@@ -196,6 +236,10 @@ class ManagerService : IManagerService.Stub() {
      * 但 SQL 关闭必须在同一个线程上），然后才断开观察者与远程配置。
      */
     fun close() {
+        // 事件补扫：先停订阅线程，再关数据库（扫描会写媒体库，不该在 close 之后还在跑）
+        runCatching { fuseEvents?.stop() }
+        fuseEvents = null
+
         recordWriter?.close()
         recordWriter = null
 
@@ -456,6 +500,7 @@ class ManagerService : IManagerService.Stub() {
                 // 设置页改完立刻生效，不必等 MediaProvider 重启
                 applyCircuitBreakerPreferences()
                 applyRemoteAutoSyncPreference()
+                applyFuseEventPreference()
                 // 关闭用量记录时同时作废正在收集的采样，并等当前这批写入结束
                 recordWriter?.setEnabled(usageRecordPreferenceEnabled())
             }
@@ -587,6 +632,11 @@ class ManagerService : IManagerService.Stub() {
         return scanQueryStatusJson()
     }
 
+    override fun getFuseEventStatus(): String {
+        enforceCallerPermission()
+        return fuseEventStatusJson()
+    }
+
     /**
      * 清空用量记录。
      *
@@ -679,6 +729,9 @@ class ManagerService : IManagerService.Stub() {
 
         /** 扫描路径改写开关（默认开启）；见 [scanRedirectEnabled]。 */
         const val SCAN_REDIRECT_PREFERENCE_KEY = "scan_redirect"
+
+        /** FUSE 事件补扫开关（默认开启）；见 [fuseEventScanEnabled]。 */
+        const val FUSE_EVENT_SCAN_PREFERENCE_KEY = "fuse_event_scan"
 
         /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
         private val EMPTY_RECORD_COLUMNS = arrayOf("id")

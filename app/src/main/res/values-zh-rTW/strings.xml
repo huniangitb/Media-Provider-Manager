@@ -192,6 +192,14 @@
     <string name="scan_query_status_available">可用</string>
     <string name="scan_query_status_degraded">已降級（%1$d 秒）</string>
     <string name="scan_query_status_unknown">未知</string>
+    <string name="fuse_event_scan_title">事件補掃</string>
+    <string name="fuse_event_scan_summary">訂閱 FUSE 寫入完成事件，主動補掃應用程式自己沒掃的檔案（2 秒去抖，每秒最多 4 次）。</string>
+    <string name="fuse_event_status_title">事件通道</string>
+    <string name="fuse_event_status_summary">已收到事件數 / 已補掃次數；daemon 不在時只是少了加速器。</string>
+    <string name="fuse_event_status_connected">已連線（補掃 %1$d 次）</string>
+    <string name="fuse_event_status_waiting">等待守護程序（補掃 %1$d 次）</string>
+    <string name="fuse_event_status_off">未啟用</string>
+    <string name="fuse_event_status_unknown">未知</string>
     <string name="usage_counts_hint">次數來自保留期（最多 7 天）內的用量記錄。記錄可能被關閉或清空過，因此不是完整累計。</string>
     <string name="record_policy_summary">最多保留 7 天、5000 組；舊庫回收後記錄庫不超過 64 MiB。清單顯示最近 500 組。採樣記錄不等於完整稽核。</string>
     <string name="record_clear_explanation">立即隱藏全部歷史記錄，磁碟空間由背景分批回收；舊歷史不會再次匯入。不會刪除媒體檔案或過濾規則。</string>

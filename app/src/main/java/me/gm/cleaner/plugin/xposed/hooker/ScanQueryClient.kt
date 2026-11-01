@@ -16,6 +16,7 @@
 package me.gm.cleaner.plugin.xposed.hooker
 
 import me.gm.cleaner.plugin.model.FuseQueryResult
+import me.gm.cleaner.plugin.model.ScanQueryCache
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.NativeQueryBridge
 import org.json.JSONObject
@@ -29,6 +30,9 @@ import org.json.JSONObject
  *
  * 只把**超时/连不上/坏响应**算失败：`ok=0`、`denied=1`、`busy=1` 都是 daemon 正常作答，
  * 不能计入熔断（否则「没有规则的路径」会把通道熔断掉）。
+ *
+ * 命中 [ScanQueryCache] 时**完全不发起通讯**：一次保存会对同一路径反复 `scan_file`，而
+ * 规则在秒级内不会变；写事件到达时由 [invalidate] 让对应路径立即失效。
  */
 class ScanQueryClient(
     private val timeoutMs: Int = TIMEOUT_MS,
@@ -36,6 +40,7 @@ class ScanQueryClient(
     private val cooldownMs: Long = COOLDOWN_MS,
     private val clock: () -> Long = System::currentTimeMillis,
     private val transport: (spath: String, uid: Int, timeoutMs: Int) -> String? = DEFAULT_TRANSPORT,
+    val cache: ScanQueryCache = ScanQueryCache(),
 ) {
     companion object {
         /** v5 §4：daemon 侧 p99 < 300µs，客户端给 2ms 总预算（含排队）。 */
@@ -73,6 +78,7 @@ class ScanQueryClient(
     @Volatile private var busyCount = 0L
     @Volatile private var failureCount = 0L
     @Volatile private var lastReason: String = ""
+    @Volatile private var cacheHitCount = 0L
 
     /** 通道当前是否可用（熔断期内为 false）。 */
     val available: Boolean get() = clock() >= openUntilMs
@@ -80,8 +86,14 @@ class ScanQueryClient(
     /**
      * 查询一条路径。返回 null 表示**通道不可用**（超时/连不上/坏响应/熔断中），
      * 调用方必须退回本地规则翻译；返回 `busy=true` 的结果同样应当降级。
+     *
+     * 缓存命中的结果不受熔断影响：那是**已经拿到的答案**，用它比降级更准。
      */
     fun query(spath: String, uid: Int): FuseQueryResult? {
+        cache.get(spath, uid)?.let { cached ->
+            cacheHitCount++
+            return cached
+        }
         if (!available) return null
         queryCount++
         val raw = try {
@@ -98,8 +110,15 @@ class ScanQueryClient(
             return null
         }
         onAnswered(parsed)
+        cache.put(spath, uid, parsed)
         return parsed
     }
+
+    /** 写事件到达：让该路径的缓存立即作废（下一次查询回到 daemon）。 */
+    fun invalidate(spath: String): Int = cache.invalidate(spath)
+
+    /** 目录级失效（mkdir / rename 源目录）。 */
+    fun invalidateTree(dir: String): Int = cache.invalidateTree(dir)
 
     private fun onFailure(kind: String) {
         failureCount++
@@ -138,5 +157,7 @@ class ScanQueryClient(
         put("busy", busyCount)
         put("failures", failureCount)
         put("lastReason", lastReason)
+        put("cacheHits", cacheHitCount)
+        put("cache", JSONObject(cache.statsJson()))
     }.toString()
 }

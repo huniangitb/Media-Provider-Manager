@@ -245,6 +245,14 @@
     <string name="scan_query_status_available">Available</string>
     <string name="scan_query_status_degraded">Degraded (%1$d s)</string>
     <string name="scan_query_status_unknown">Unknown</string>
+    <string name="fuse_event_scan_title">Event rescan</string>
+    <string name="fuse_event_scan_summary">Subscribe to FUSE write events and rescan files the app never scanned itself (2 s debounce, ≤4 scans/s).</string>
+    <string name="fuse_event_status_title">Event channel</string>
+    <string name="fuse_event_status_summary">Received events / rescans performed. A missing daemon only disables this accelerator.</string>
+    <string name="fuse_event_status_connected">Connected (%1$d rescans)</string>
+    <string name="fuse_event_status_waiting">Waiting for daemon (%1$d rescans)</string>
+    <string name="fuse_event_status_off">Disabled</string>
+    <string name="fuse_event_status_unknown">Unknown</string>
     <string name="usage_counts_hint">Counts come from retained usage records (up to 7 days). Recording may have been off or cleared, so they are not complete totals.</string>
     <string name="record_policy_summary">Keeps up to 7 days, 5,000 groups and a 64 MiB log database after legacy cleanup. This list shows the latest 500 groups. Diagnostic samples are not a complete audit.</string>
     <string name="record_clear_explanation">Hide all saved history immediately and reclaim its storage gradually in the background. Old history will not be imported again. Media files and filtering rules are not deleted.</string>
