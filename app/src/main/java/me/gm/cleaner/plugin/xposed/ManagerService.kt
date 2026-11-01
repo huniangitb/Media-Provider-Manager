@@ -212,12 +212,49 @@ class ManagerService : IManagerService.Stub() {
         // 初始合并：让 hookers 能看到已缓存的远程模板（包含空清空场景）
         refreshTemplates()
 
-        // 启动订阅（JNI 可用时自动启用，免手动拉取）
+        // 创建订阅管理器；是否自动启动由用户设置 remote_auto_sync 决定（默认关闭）
         configSubscriptionManager = ConfigSubscriptionManager(remoteFile) {
             remoteSp?.invalidateCache()
             // 订阅更新时同步远程模板到 ruleSp.templates，供 hookers 使用
             refreshTemplates()
-        }.also { it.start() }
+        }
+        if (remoteAutoSyncEnabled()) {
+            RemoteConfigLogBuffer.log("Auto sync enabled, starting subscription")
+            configSubscriptionManager?.start()
+        } else {
+            RemoteConfigLogBuffer.log("Auto sync disabled, subscription not started")
+        }
+    }
+
+    /**
+     * 远程配置自动同步开关（root 偏好 remote_auto_sync，默认关闭）。
+     *
+     * 手改过的 JSON 值（类型不对）不能让 MediaProvider 起不来，退回默认值。
+     */
+    private fun remoteAutoSyncEnabled(): Boolean = try {
+        rootSp.getBoolean(REMOTE_AUTO_SYNC_PREFERENCE_KEY, false)
+    } catch (t: Throwable) {
+        L.e("ManagerService", "Invalid '$REMOTE_AUTO_SYNC_PREFERENCE_KEY' preference, using default", t)
+        false
+    }
+
+    /**
+     * 用户改完自动同步开关后立刻生效：开启则启动订阅，关闭则停止订阅。
+     * 订阅更新回调只刷新模板缓存，停止不会丢失已拉取的远程配置（仍在 rule_remote）。
+     */
+    private fun applyRemoteAutoSyncPreference() {
+        val manager = configSubscriptionManager ?: return
+        if (remoteAutoSyncEnabled()) {
+            if (!manager.isSubscribed) {
+                RemoteConfigLogBuffer.log("Auto sync turned on, starting subscription")
+                manager.start()
+            }
+        } else {
+            if (manager.isSubscribed) {
+                RemoteConfigLogBuffer.log("Auto sync turned off, stopping subscription")
+            }
+            manager.stop()
+        }
     }
 
     /**
@@ -393,6 +430,7 @@ class ManagerService : IManagerService.Stub() {
                 rootSp.write(what)
                 // 设置页改完立刻生效，不必等 MediaProvider 重启
                 applyCircuitBreakerPreferences()
+                applyRemoteAutoSyncPreference()
                 // 关闭用量记录时同时作废正在收集的采样，并等当前这批写入结束
                 recordWriter?.setEnabled(usageRecordPreferenceEnabled())
             }
@@ -508,6 +546,7 @@ class ManagerService : IManagerService.Stub() {
             put("isRetrying", fetcher.isRetrying)
             put("isSubscribed", subscribed)
             put("subscribeStatus", ConfigSubscriptionManager.subscribeStatus)
+            put("autoSync", remoteAutoSyncEnabled())
             put("lastStartError", ConfigSubscriptionManager.lastStartError ?: JSONObject.NULL)
         }
         return status.toString()
@@ -604,6 +643,9 @@ class ManagerService : IManagerService.Stub() {
 
         /** 与 R.string.usage_record_key 一致（translatable=false）；见 usageRecordPreferenceEnabled。 */
         private const val USAGE_RECORD_PREFERENCE_KEY = "usage_record"
+
+        /** 远程配置自动同步开关（可选开启，默认关闭）；见 remoteAutoSyncEnabled。 */
+        const val REMOTE_AUTO_SYNC_PREFERENCE_KEY = "remote_auto_sync"
 
         /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
         private val EMPTY_RECORD_COLUMNS = arrayOf("id")

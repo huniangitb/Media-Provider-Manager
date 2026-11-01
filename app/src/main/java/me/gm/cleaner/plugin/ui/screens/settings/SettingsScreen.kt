@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
@@ -50,6 +51,7 @@ import me.gm.cleaner.plugin.ui.components.PreferenceGroup
 import me.gm.cleaner.plugin.ui.components.SectionHeader
 import me.gm.cleaner.plugin.ui.components.TopLevelTopBar
 import me.gm.cleaner.plugin.ui.navigation.AppRoute
+import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import org.json.JSONObject
 
@@ -70,6 +72,10 @@ fun SettingsScreen(
     var usageRecord by remember(rootSpJson) {
         mutableStateOf(prefs.optBoolean("usage_record", true))
     }
+    // 远程配置自动同步：可选开启（默认关闭），关闭时仅保留手动拉取
+    var remoteAutoSync by remember(rootSpJson) {
+        mutableStateOf(prefs.optBoolean("remote_auto_sync", false))
+    }
     // 0 = 关闭熔断；键缺省时用 QueryCircuitBreaker 的默认阈值，与 hook 侧读到的一致
     var queryRateLimit by remember(rootSpJson) {
         mutableStateOf(
@@ -80,11 +86,12 @@ fun SettingsScreen(
         )
     }
     var rateLimitDialog by remember { mutableStateOf(false) }
-    // 两个设置项共用 root 配置：写回时都要带上对方的值，否则会把另一项覆盖成默认
+    // 三个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
     val persistRootSettings: () -> Unit = {
         val updated = JSONObject(prefs.toString())
         updated.put("usage_record", usageRecord)
         updated.put(QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY, queryRateLimit)
+        updated.put(ManagerService.REMOTE_AUTO_SYNC_PREFERENCE_KEY, remoteAutoSync)
         onRootSettingsChange(updated.toString())
     }
 
@@ -153,6 +160,17 @@ fun SettingsScreen(
                                 onClick = { rateLimitDialog = true },
                             )
                         }
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.remote_auto_sync_title),
+                            summary = stringResource(R.string.remote_auto_sync_summary),
+                            checked = remoteAutoSync,
+                            icon = Icons.Default.CloudSync,
+                            onCheckedChange = { newValue ->
+                                remoteAutoSync = newValue
+                                persistRootSettings()
+                            },
+                        )
                     }
                 }
             }

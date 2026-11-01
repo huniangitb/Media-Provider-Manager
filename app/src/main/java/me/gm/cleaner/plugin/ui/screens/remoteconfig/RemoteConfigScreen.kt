@@ -163,6 +163,7 @@ fun RemoteConfigScreen(
     val logCount = statusObj?.optInt("logCount", 0) ?: 0
     val subscribeStatus = statusObj?.optString("subscribeStatus", null)
     val lastStartError = statusObj?.optString("lastStartError", null)?.takeIf { it != "null" }
+    val autoSync = statusObj?.optBoolean("autoSync", false) ?: false
     val isConnected = lastPull > 0 && errorMsg == null && !isRetryingStatus
 
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -262,6 +263,10 @@ fun RemoteConfigScreen(
                                 stringResource(R.string.remote_retry_active),
                             )
                         }
+                        StatusRow(
+                            stringResource(R.string.remote_auto_sync_state),
+                            stringResource(if (autoSync) R.string.remote_auto_sync_on else R.string.remote_auto_sync_off),
+                        )
                         if (isSubscribed) {
                             StatusRow(
                                 stringResource(R.string.remote_subscription),

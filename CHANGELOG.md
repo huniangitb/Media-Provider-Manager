@@ -40,6 +40,10 @@
   - 设置页「从剪贴板恢复」现在会先把配置规整成当前 schema 再落盘。
 - 数据库升级实测：v1 → v4、v3 → v4 均平滑迁移（旧记录按 16 条/轮有界导入为 legacy 摘要、旧表清空、`legacy_import_done=1`、Room identity hash 正常更新）。
 
+### 远程配置
+
+- 远程配置自动同步改为**可选开启**（设置页「远程自动同步」开关，默认关闭）：开启后通过订阅自动接收配置推送，关闭时仅保留「立即拉取」手动更新；开关改动即时生效（写回 root 偏好即启动/停止订阅，无需重启 MediaProvider），已拉取的远程配置在关闭后仍保留在本地缓存。
+
 ### 构建与质量
 
 - 修复 22 个既有 Android Lint error（`lintDebug` 此前一直是红的）：日志级别闸门改名去掉 `LogTagMismatch` 误报、Compose 里的资源读取提到组合期（`stringResource` / `LocalResources`）、Xposed 必需的 `attachInfo` 反射显式抑制并注明理由。

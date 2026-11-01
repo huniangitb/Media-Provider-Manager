@@ -180,6 +180,11 @@
     <string name="settings_remote_config_summary">檢視遠端拉取的設定與連線狀態</string>
     <string name="remote_copy_logs">複製日誌</string>
     <string name="remote_logs_copied">日誌已複製到剪貼簿</string>
+    <string name="remote_auto_sync_title">遠端自動同步</string>
+    <string name="remote_auto_sync_summary">透過訂閱自動同步遠端設定。關閉後可隨時用「立即拉取」手動更新。</string>
+    <string name="remote_auto_sync_state">自動同步</string>
+    <string name="remote_auto_sync_on">已開啟</string>
+    <string name="remote_auto_sync_off">已關閉（手動拉取）</string>
     <string name="usage_counts_hint">次數來自保留期（最多 7 天）內的用量記錄。記錄可能被關閉或清空過，因此不是完整累計。</string>
     <string name="record_policy_summary">最多保留 7 天、5000 組；舊庫回收後記錄庫不超過 64 MiB。清單顯示最近 500 組。採樣記錄不等於完整稽核。</string>
     <string name="record_clear_explanation">立即隱藏全部歷史記錄，磁碟空間由背景分批回收；舊歷史不會再次匯入。不會刪除媒體檔案或過濾規則。</string>
