@@ -206,6 +206,8 @@
     <string name="remote_auto_sync_state">自动同步</string>
     <string name="remote_auto_sync_on">已开启</string>
     <string name="remote_auto_sync_off">已关闭（手动拉取）</string>
+    <string name="scan_redirect_title">改写媒体扫描路径</string>
+    <string name="scan_redirect_summary">应用请求扫描被重定向的路径时，改为扫描真实文件，让文件立刻出现在相册里。当前使用本地规则，接入 Fuse-Proxy 后改由它裁定。</string>
     <string name="usage_counts_hint">次数来自保留期（最多 7 天）内的用量记录。记录可能被关闭或清空过，因此不是完整累计。</string>
     <string name="record_policy_summary">最多保留 7 天、5000 组；旧库回收后日志库不超过 64 MiB。列表显示最近 500 组。采样记录不等于完整审计。</string>
     <string name="record_clear_explanation">立即隐藏全部历史记录，磁盘空间由后台分批回收；旧历史不会再次导入。不会删除媒体文件或过滤规则。</string>

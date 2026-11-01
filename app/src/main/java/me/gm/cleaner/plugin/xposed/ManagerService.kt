@@ -79,6 +79,19 @@ class ManagerService : IManagerService.Stub() {
     /** hook 侧是否应当记录：写者可用且用量记录开关打开。 */
     val recordingEnabled: Boolean get() = recordWriter?.enabled == true
 
+    /**
+     * 扫描路径改写开关（FUSE-EVENTS.md v5 的 P2a，默认开启）。
+     *
+     * 关掉后 `scan_file` 一律原样透传；配置损坏时按默认值（开）处理 —— 不能让手改坏的 JSON
+     * 把扫描改写永久关死，那样只能靠清数据恢复。
+     */
+    val scanRedirectEnabled: Boolean get() = try {
+        rootSp.getBoolean(SCAN_REDIRECT_PREFERENCE_KEY, true)
+    } catch (t: Throwable) {
+        L.e("ManagerService", "Invalid '$SCAN_REDIRECT_PREFERENCE_KEY' preference, using default", t)
+        true
+    }
+
     // ==================== 查询熔断配置 ====================
 
     /**
@@ -646,6 +659,9 @@ class ManagerService : IManagerService.Stub() {
 
         /** 远程配置自动同步开关（可选开启，默认关闭）；见 remoteAutoSyncEnabled。 */
         const val REMOTE_AUTO_SYNC_PREFERENCE_KEY = "remote_auto_sync"
+
+        /** 扫描路径改写开关（默认开启）；见 [scanRedirectEnabled]。 */
+        const val SCAN_REDIRECT_PREFERENCE_KEY = "scan_redirect"
 
         /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
         private val EMPTY_RECORD_COLUMNS = arrayOf("id")

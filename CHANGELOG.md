@@ -24,6 +24,12 @@
 - 无规则快速放行提前到解析之前：插入在调用 `ensureUniqueFileColumns`（6–8 次反射）之前、删除在「先查一遍要删哪些行」之前就直通，应用没有生效规则且未开记录时不再为模块付任何代价。
 - 日志清理：`QueryHooker` / `InsertHooker` 里调试期添加的逐次追踪日志（release 下 minLogLevel=ERROR 照样输出）删除或降级为 debug，且带参数的日志统一用 `if (L.isDebug)` 短路，避免 release 下白拼字符串。
 
+### 扫描路径改写（FUSE 联动 P2a）
+
+- 应用保存图片后会 `scanFile(虚拟路径)`：该路径若被重定向，MediaProvider 视图里就是「文件不存在」，相册要等 idle 维护扫描才刷新（分钟级）。现在在 `ContentProvider.call("scan_file")` 上把虚拟路径翻译成真实路径再交给 MediaProvider 扫，REDIRECT 的文件保存后立即入库。
+- 决策顺序固定：只读优先（拒绝即无文件可扫）→ 未命中重定向原样透传 → 目标不存在原样透传（不伪造成功）→ 命中且存在才改写；决策表由 `ScanTranslationTest` 覆盖。
+- fail-open：拿不到服务、规则解析异常、调用方是系统（MediaProvider 自身扫描）或在 FUSE 线程上时，一律原样透传。
+- 设置页新增「改写媒体扫描路径」开关（默认开启）。本地规则只是降级路径：等 Fuse-Proxy 的 `nsp_fs_query` 上线后，翻译改由 daemon 权威裁定（见 `FUSE-EVENTS.md` v5 与 `FUSE-EVENTS-REVIEW.md`）。
 ### 用量记录
 
 - 有界存储：表结构升级到 v4（`UsageRecord` + `RecordMaintenance`），记录按「应用 + 媒体集合 + 过滤状态 + 1 分钟窗口」聚合计数，明细只保留一次采样（≤16 条 / 8 KiB）。

@@ -35,6 +35,7 @@ import me.gm.cleaner.plugin.xposed.hooker.DeleteHooker
 import me.gm.cleaner.plugin.xposed.hooker.FileHooker
 import me.gm.cleaner.plugin.xposed.hooker.InsertHooker
 import me.gm.cleaner.plugin.xposed.hooker.QueryHooker
+import me.gm.cleaner.plugin.xposed.hooker.ScanHooker
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -53,6 +54,7 @@ class XposedInit : XposedModule() {
         const val QUERY_INTERNAL = "queryInternal"
         const val INSERT_FILE = "insertFile"
         const val DELETE_INTERNAL = "deleteInternal"
+        const val SCAN_CALL = "scanCall"
         const val FILE_MKDIR = "file.mkdir"
         const val FILE_MKDIRS = "file.mkdirs"
     }
@@ -265,6 +267,7 @@ class XposedInit : XposedModule() {
                 id.startsWith(HookIds.QUERY_INTERNAL) -> QueryHooker(services)
                 id.startsWith(HookIds.INSERT_FILE) -> InsertHooker(services)
                 id.startsWith(HookIds.DELETE_INTERNAL) -> DeleteHooker(services)
+                id.startsWith(HookIds.SCAN_CALL) -> ScanHooker(services)
                 id == HookIds.FILE_MKDIR || id == HookIds.FILE_MKDIRS -> FileHooker()
                 else -> continue
             }
@@ -307,9 +310,11 @@ class XposedInit : XposedModule() {
             var hookedQuery = 0
             var hookedInsert = 0
             var hookedDelete = 0
+            var hookedScanCall = 0
             var skippedQuery = 0
             var skippedInsert = 0
             var skippedDelete = 0
+            var skippedScanCall = 0
             var c: Class<*>? = mediaProvider
             while (c != null && c != Any::class.java && c != Object::class.java) {
                 for (method in c.declaredMethods) {
@@ -340,6 +345,20 @@ class XposedInit : XposedModule() {
                         } else {
                             skippedDelete++
                         }
+
+                        // 扫描入口：应用保存后调 ContentResolver.call(authority, "scan_file", path, null)
+                        // 基类 ContentProvider.call 只在子类没重写时由 fallback 处理，
+                        // 否则同一次调用会被拦两次（改写结果再被 base hook 看一遍）。
+                        "call" -> if (method.declaringClass == ContentProvider::class.java) {
+                            skippedScanCall++
+                        } else if (isScanCallSignature(method.parameterTypes)) {
+                            if (tryHook(method, HookIds.SCAN_CALL, ScanHooker(services))) {
+                                hookedScanCall++
+                                L.d("MediaProviderLoaded", "Hooked call: " + method.toGenericString())
+                            }
+                        } else {
+                            skippedScanCall++
+                        }
                     }
                 }
                 c = c.superclass
@@ -348,7 +367,8 @@ class XposedInit : XposedModule() {
                 "MediaProviderLoaded",
                 "Hook installation summary: queryInternal=$hookedQuery (skipped $skippedQuery), " +
                     "insertFile=$hookedInsert (skipped $skippedInsert), " +
-                    "deleteInternal=$hookedDelete (skipped $skippedDelete)",
+                    "deleteInternal=$hookedDelete (skipped $skippedDelete), " +
+                    "scanCall=$hookedScanCall (skipped $skippedScanCall)",
             )
             if (hookedQuery == 0) {
                 L.e("MediaProviderLoaded", "queryInternal NOT hooked on ${mediaProvider.name} — fail-open, query hooks disabled")
@@ -360,8 +380,36 @@ class XposedInit : XposedModule() {
             if (hookedDelete == 0) {
                 L.e("MediaProviderLoaded", "deleteInternal NOT hooked on ${mediaProvider.name} — fail-open, delete hooks disabled")
             }
+            if (hookedScanCall == 0) {
+                // 少数 ROM 的 MediaProvider 不重写 call（直接用 ContentProvider 的实现）。
+                // 此时退回 hook 基类：本进程只有 MediaProvider 一个 provider，影响面可控。
+                L.e("MediaProviderLoaded", "call(scan_file) not found — trying ContentProvider.call fallback")
+                hookContentProviderCallFallback()
+            }
         } catch (t: Throwable) {
             L.e("Error hooking MediaProvider methods", t)
+        }
+    }
+
+    /**
+     * MediaProvider 没重写 `call` 时的兜底：hook `ContentProvider.call` 基类。
+     *
+     * 只装在 MediaProvider 进程里（该进程只有它一个 provider），所以不会误伤其它 provider；
+     * 若 MediaProvider 自己重写过 call，就不会走到这里，避免同一次调用被拦两次。
+     */
+    private fun hookContentProviderCallFallback() {
+        try {
+            val call = ContentProvider::class.java.getDeclaredMethod(
+                "call",
+                String::class.java,
+                String::class.java,
+                Bundle::class.java,
+            )
+            call.isAccessible = true
+            installHook(call, HookIds.SCAN_CALL + "#base", ScanHooker(services))
+            L.d("MediaProviderLoaded", "Hooked ContentProvider.call (fallback for scan_file)")
+        } catch (t: Throwable) {
+            L.e("MediaProviderLoaded", "ContentProvider.call fallback failed — scan rewrite disabled", t)
         }
     }
 
@@ -435,6 +483,16 @@ class XposedInit : XposedModule() {
                 params[3] == ContentValues::class.java &&
                 params[4] == Int::class.javaPrimitiveType
     }
+
+    /**
+     * call(String method, String arg, Bundle extras)
+     * 与 ScanHooker 读取的参数下标一致（0=method, 1=path）；多余参数（如 userId）由 hooker 原样带过。
+     */
+    private fun isScanCallSignature(params: Array<Class<*>>): Boolean =
+        params.size >= 3 &&
+            params[0] == String::class.java &&
+            params[1] == String::class.java &&
+            params[2] == Bundle::class.java
 
     /** deleteInternal：R+ 是 (Uri, Bundle)；Q 是 (Uri, String selection, String[] selectionArgs) */
     private fun isDeleteInternalSignature(params: Array<Class<*>>): Boolean = when {

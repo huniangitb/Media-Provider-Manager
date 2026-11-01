@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
@@ -76,6 +77,10 @@ fun SettingsScreen(
     var remoteAutoSync by remember(rootSpJson) {
         mutableStateOf(prefs.optBoolean("remote_auto_sync", false))
     }
+    // 扫描路径改写（FUSE-EVENTS v5 的 P2a）：默认开启，关闭后 scan_file 一律原样透传
+    var scanRedirect by remember(rootSpJson) {
+        mutableStateOf(prefs.optBoolean(ManagerService.SCAN_REDIRECT_PREFERENCE_KEY, true))
+    }
     // 0 = 关闭熔断；键缺省时用 QueryCircuitBreaker 的默认阈值，与 hook 侧读到的一致
     var queryRateLimit by remember(rootSpJson) {
         mutableStateOf(
@@ -86,12 +91,13 @@ fun SettingsScreen(
         )
     }
     var rateLimitDialog by remember { mutableStateOf(false) }
-    // 三个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
+    // 四个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
     val persistRootSettings: () -> Unit = {
         val updated = JSONObject(prefs.toString())
         updated.put("usage_record", usageRecord)
         updated.put(QueryCircuitBreaker.PREFERENCE_THRESHOLD_KEY, queryRateLimit)
         updated.put(ManagerService.REMOTE_AUTO_SYNC_PREFERENCE_KEY, remoteAutoSync)
+        updated.put(ManagerService.SCAN_REDIRECT_PREFERENCE_KEY, scanRedirect)
         onRootSettingsChange(updated.toString())
     }
 
@@ -168,6 +174,17 @@ fun SettingsScreen(
                             icon = Icons.Default.CloudSync,
                             onCheckedChange = { newValue ->
                                 remoteAutoSync = newValue
+                                persistRootSettings()
+                            },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.scan_redirect_title),
+                            summary = stringResource(R.string.scan_redirect_summary),
+                            checked = scanRedirect,
+                            icon = Icons.Default.Refresh,
+                            onCheckedChange = { newValue ->
+                                scanRedirect = newValue
                                 persistRootSettings()
                             },
                         )

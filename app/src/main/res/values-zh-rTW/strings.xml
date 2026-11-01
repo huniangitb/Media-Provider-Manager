@@ -185,6 +185,8 @@
     <string name="remote_auto_sync_state">自動同步</string>
     <string name="remote_auto_sync_on">已開啟</string>
     <string name="remote_auto_sync_off">已關閉（手動拉取）</string>
+    <string name="scan_redirect_title">改寫媒體掃描路徑</string>
+    <string name="scan_redirect_summary">應用程式請求掃描被重新導向的路徑時，改為掃描真實檔案，讓檔案立刻出現在相簿裡。目前使用本機規則，接入 Fuse-Proxy 後改由它裁定。</string>
     <string name="usage_counts_hint">次數來自保留期（最多 7 天）內的用量記錄。記錄可能被關閉或清空過，因此不是完整累計。</string>
     <string name="record_policy_summary">最多保留 7 天、5000 組；舊庫回收後記錄庫不超過 64 MiB。清單顯示最近 500 組。採樣記錄不等於完整稽核。</string>
     <string name="record_clear_explanation">立即隱藏全部歷史記錄，磁碟空間由背景分批回收；舊歷史不會再次匯入。不會刪除媒體檔案或過濾規則。</string>
