@@ -278,6 +278,40 @@ class QueryFilterTest {
     }
 
     @Test
+    fun sandboxKeepsRedirectTargetsAndStillHidesTheirSources() {
+        val redirect = template(
+            enableSandbox = true,
+            redirectRules = listOf(Template.RedirectRule("Pictures", "Pictures/@AI/app")),
+        )
+        val filter = QueryFilter.build(listOf(redirect), MediaTables.FILES)!!
+
+        // 落点下的行照常放行（展示层再反向改写成 source）
+        assertEquals(
+            listOf("/storage/emulated/0/Pictures/@AI/app", "/storage/emulated/0/Pictures/@AI/app/%"),
+            filter.arguments,
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(redirect), MediaTables.FILES,
+                "/storage/emulated/0/Pictures/@AI/app/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        // 源路径本身不因此变成沙盒里的可访问目录
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(redirect), MediaTables.FILES,
+                "/storage/emulated/0/Pictures/Screenshots/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(redirect), MediaTables.FILES,
+                "/storage/emulated/0/Movies/a.mp4", "video/mp4", 3,
+            ),
+        )
+    }
+
+    @Test
     fun rejectsSampleMirrorsThePushedDownFilter() {
         val sandbox = template(enableSandbox = true)
         assertTrue(
@@ -468,6 +502,7 @@ class QueryFilterTest {
         allowPaths: List<String>? = null,
         enableSandbox: Boolean = false,
         applyToApp: List<String> = listOf("com.example.app"),
+        redirectRules: List<Template.RedirectRule>? = null,
     ) = Template(
         templateName = "test",
         hookOperation = listOf("query"),
@@ -476,5 +511,6 @@ class QueryFilterTest {
         filterPath = filterPath,
         enableSandbox = enableSandbox,
         allowPaths = allowPaths,
+        redirectRules = redirectRules,
     )
 }

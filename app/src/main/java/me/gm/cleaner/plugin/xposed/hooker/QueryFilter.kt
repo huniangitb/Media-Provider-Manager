@@ -181,6 +181,8 @@ internal object QueryFilter {
         if (capabilities == null) return isSandboxEffective(templates)
         val mediaTypeValue = mediaType ?: MimeUtils.resolveMediaType(mimeType)
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        val redirectTargets = templates.flatMap { it.redirectRules.orEmpty() }
+            .map { resolveRulePath(it.target) }
         // 与 [build] 同一套作用域顺序：由高到低，第一个表态的作用域决定结果
         for (scope in templates.scopedGroups()) {
             val allowListed = capabilities.hasDataColumn && data != null &&
@@ -189,7 +191,9 @@ internal object QueryFilter {
                     }
             if (allowListed) return false
             val globalScope = scope.any { it.applyToApp?.contains("*") == true }
-            if (scope.any { it.enableSandbox } && !(globalScope && globalSandboxOverridden)) {
+            if (scope.any { it.enableSandbox } && !(globalScope && globalSandboxOverridden) &&
+                redirectTargets.none { containsPath(it, data) }
+            ) {
                 return true
             }
             val rejected = scope.any { template ->
@@ -377,8 +381,17 @@ internal object QueryFilter {
         templates: List<Template>, capabilities: TableCapabilities
     ): List<ScopeFilter> {
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        // 沙盒里真实文件躺在 redirect 的落点上，改写到 source 只是展示层的事：
+        // 命中落点的行照常放行，源路径本身不因此变成可访问目录
+        val redirectTargets = if (capabilities.hasDataColumn) {
+            templates.flatMap { it.redirectRules.orEmpty() }
+                .map { resolveRulePath(it.target) }
+                .distinct()
+        } else {
+            emptyList()
+        }
         return templates.scopedGroups().map { group ->
-            compileScope(group, capabilities, globalSandboxOverridden)
+            compileScope(group, capabilities, globalSandboxOverridden, redirectTargets)
         }
     }
 
@@ -386,8 +399,20 @@ internal object QueryFilter {
         templates: List<Template>,
         capabilities: TableCapabilities,
         globalSandboxOverridden: Boolean,
+        redirectTargets: List<String>,
     ): ScopeFilter {
-        val allows = if (capabilities.hasDataColumn) allowConditions(templates) else emptyList()
+        val allows = if (capabilities.hasDataColumn) {
+            val allowed = allowConditions(templates).toMutableList()
+            // 沙盒只挡非落点行：落点下的行属于 redirect 的正常落盘区
+            if (templates.any { it.enableSandbox } &&
+                !(templates.any { it.applyToApp?.contains("*") == true } && globalSandboxOverridden)
+            ) {
+                redirectTargets.forEach { allowed += underCondition(it) }
+            }
+            allowed
+        } else {
+            emptyList()
+        }
         val globalScope = templates.any { it.applyToApp?.contains("*") == true }
         var rejectsAll = templates.any { it.enableSandbox } &&
                 !(globalScope && globalSandboxOverridden)

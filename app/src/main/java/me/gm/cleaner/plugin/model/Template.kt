@@ -302,11 +302,18 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
         if (templates.isEmpty()) return dataList.map { false }
         val scopes = templates.scopedGroups()
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        // 重定向先定落点再判沙盒：写入走的是 source 路径，落盘在 target，沙盒要按落点裁决
+        val redirectTargets = redirectTargetPrefixes(templates)
+        val isRedirectLanding: (String) -> Boolean = { path ->
+            redirectTargets.any {
+                FileUtils.contains(it, resolveRedirectInternal(templates, path))
+            }
+        }
         return dataList.zip(mimeTypeList).map { (data, mimeType) ->
             val mediaType = MimeUtils.resolveMediaType(mimeType)
             // 作用域优先：由高到低，第一个对这条数据表态的作用域决定结果
             scopes.firstNotNullOfOrNull { scope ->
-                scope.decide(data, mediaType, globalSandboxOverridden)
+                scope.decide(data, mediaType, globalSandboxOverridden, isRedirectLanding)
             } ?: false
         }
     }
@@ -317,7 +324,10 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
      * 作用域内同样是「放行优先」：同层命中 allowPaths 后，本层其它拒绝规则不再生效。
      */
     private fun List<Template>.decide(
-        data: String, mediaType: Int, globalSandboxOverridden: Boolean
+        data: String,
+        mediaType: Int,
+        globalSandboxOverridden: Boolean,
+        isRedirectLanding: (String) -> Boolean,
     ): Boolean? {
         if (any { template ->
                 template.allowPaths?.any { FileUtils.contains(resolveRulePath(it), data) } == true
@@ -326,7 +336,11 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
         }
         // 沙盒开启 → 拒绝所有媒体类型；全局层的沙盒被应用层显式关闭时跳过
         val globalScope = any { it.applyToApp?.contains("*") == true }
-        if (any { it.enableSandbox } && !(globalScope && globalSandboxOverridden)) return true
+        if (any { it.enableSandbox } && !(globalScope && globalSandboxOverridden) &&
+            !isRedirectLanding(data)
+        ) {
+            return true
+        }
         val rejected = any { template ->
             (template.permittedMediaTypes != null && template.permittedMediaTypes.isNotEmpty() &&
                     mediaType !in template.permittedMediaTypes) ||
@@ -334,6 +348,12 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
         }
         return if (rejected) true else null
     }
+
+    /** 所有重定向规则的落点前缀（已解析成绝对路径） */
+    private fun redirectTargetPrefixes(templates: List<Template>): List<String> =
+        templates.flatMap { it.redirectRules.orEmpty() }
+            .map { resolveRulePath(it.target) }
+            .distinct()
 
     /**
      * 过滤无效的重定向规则，避免一条坏规则破坏所有应用的路径：

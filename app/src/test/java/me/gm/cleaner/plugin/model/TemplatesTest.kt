@@ -564,6 +564,31 @@ class TemplatesTest {
         )
     }
 
+    @Test
+    fun sandboxKeepsRedirectLandingsReachable() {
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    name = "redirect",
+                    apps = listOf("com.app.a"),
+                    sandbox = true,
+                    redirectRules = listOf(Template.RedirectRule("Pictures", "Pictures/@AI/app")),
+                ),
+            ),
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        fun intercept(path: String) = templates.applyTemplates(
+            applicable, listOf(path), listOf("image/jpeg")
+        ).single()
+
+        // 写入走 source 路径、落盘在 target：沙盒按落点裁决，两者都不拦
+        assertFalse(intercept("$root/Pictures/a.jpg"))
+        assertFalse(intercept("$root/Pictures/@AI/app/a.jpg"))
+        // 落点之外照旧被沙盒拦住
+        assertTrue(intercept("$root/Movies/a.mp4"))
+    }
+
     private fun remoteTemplate(
         name: String,
         apps: List<String>,
@@ -571,6 +596,7 @@ class TemplatesTest {
         injectEnable: Boolean? = null,
         filterPath: List<String>? = null,
         allowPaths: List<String>? = null,
+        redirectRules: List<Template.RedirectRule>? = null,
     ) = Template(
         templateName = name,
         hookOperation = listOf("query", "insert"),
@@ -578,6 +604,7 @@ class TemplatesTest {
         permittedMediaTypes = null,
         filterPath = filterPath,
         allowPaths = allowPaths,
+        redirectRules = redirectRules,
         enableSandbox = sandbox,
         injectEnable = injectEnable,
         globalInject = false,
