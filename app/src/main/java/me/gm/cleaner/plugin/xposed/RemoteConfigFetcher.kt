@@ -49,6 +49,24 @@ class RemoteConfigFetcher(
         private const val RETRY_INTERVAL_MS = 5000L
         /** 最大连续重试次数，超过后暂停直到下次手动拉取 */
         private const val MAX_RETRIES = 10
+
+        /**
+         * 读 injector 的全局注入开关（STATIC 载荷里的 `global.switches.global_inject`）。
+         *
+         * GET 的模板和订阅推送都不带这个开关，每拿到一份新配置都得单独问一次。
+         * 取不到（JNI 未加载、injector 不在、旧广播没有 switches）时返回 null，
+         * 调用方保持模板自带的值。
+         */
+        fun fetchGlobalInjectSwitch(): Boolean? {
+            if (!NativeConfigBridge.ensureLoaded()) return null
+            val payload = try {
+                NativeConfigBridge.nativeFetchConfig("STATIC")
+            } catch (t: Throwable) {
+                L.e("RemoteConfigFetcher", "STATIC fetch failed", t)
+                return null
+            }
+            return TemplateCompat.globalInjectFromStatic(payload)
+        }
     }
 
     /** 上次成功拉取的时间戳（epoch millis） */
@@ -147,7 +165,11 @@ class RemoteConfigFetcher(
         }
 
         RemoteConfigLogBuffer.log("JNI fetch succeeded, ${response.length} chars")
-        return processResponse(response)
+        val globalInject = fetchGlobalInjectSwitch()
+        RemoteConfigLogBuffer.log(
+            "Global inject switch: ${if (globalInject == null) "unavailable" else if (globalInject) "ON" else "OFF"}"
+        )
+        return processResponse(TemplateCompat.applyGlobalInject(response, globalInject))
     }
 
     @Synchronized

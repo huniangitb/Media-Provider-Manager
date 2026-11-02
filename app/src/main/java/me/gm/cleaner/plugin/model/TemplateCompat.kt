@@ -50,6 +50,10 @@ internal object TemplateCompat {
     private val DEFAULT_OPERATIONS = listOf("query", "insert")
     private val OPERATIONS = DEFAULT_OPERATIONS.toSet()
 
+    /** STATIC 载荷里开关的取值。 */
+    private const val SWITCH_ON = "ON"
+    private const val SWITCH_OFF = "OFF"
+
     /**
      * 解析模板数组，逐条做兼容规整与校验。
      *
@@ -107,6 +111,62 @@ internal object TemplateCompat {
         val array = JsonArray()
         templates.forEach { array.add(Template.GSON.toJsonTree(it)) }
         return array.toString()
+    }
+
+    /**
+     * 从 injector 的 STATIC 载荷里读全局注入开关。
+     *
+     * GET 的模板里没有真实开关：GLOBAL 模板的 `global_inject` 是模板字段，
+     * injector 一律填 false，开关本身在 STATIC 的 `global.switches.global_inject`
+     * 里，取值 `"ON"` / `"OFF"`。载荷缺这段或取值认不出来时返回 null，
+     * 调用方据此保持模板自带的值（兼容不认识 switches 的旧广播）。
+     */
+    fun globalInjectFromStatic(payload: String?): Boolean? {
+        if (payload.isNullOrBlank()) return null
+        val root = runCatching { JsonParser.parseString(payload) }.getOrNull() ?: return null
+        if (!root.isJsonObject) return null
+        val switches = root.asJsonObject.objectOrNull("global")?.objectOrNull("switches") ?: return null
+        val value = switches.get("global_inject") ?: return null
+        if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) return null
+        return when (value.asString.trim().uppercase()) {
+            SWITCH_ON -> true
+            SWITCH_OFF -> false
+            else -> null
+        }
+    }
+
+    /**
+     * 用全局注入开关覆盖模板里的 `global_inject`。
+     *
+     * 只有 `apply_to_app` 含 `*` 的是全局模板，其余模板的注入与否由所属应用段决定。
+     * [enabled] 为 null（开关取不到）时原样返回。
+     */
+    fun applyGlobalInject(json: String, enabled: Boolean?): String {
+        if (enabled == null || json.isBlank()) return json
+        val root = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return json
+        if (!root.isJsonArray) return json
+        var rewritten = false
+        for (element in root.asJsonArray) {
+            if (!element.isJsonObject) continue
+            val template = element.asJsonObject
+            if (!appliesToAllApps(template)) continue
+            template.addProperty("global_inject", enabled)
+            rewritten = true
+        }
+        return if (rewritten) root.asJsonArray.toString() else json
+    }
+
+    private fun appliesToAllApps(template: JsonObject): Boolean {
+        val apps = template.get("apply_to_app") ?: return false
+        if (!apps.isJsonArray) return false
+        return apps.asJsonArray.any {
+            it.isJsonPrimitive && it.asJsonPrimitive.isString && it.asString == "*"
+        }
+    }
+
+    private fun JsonObject.objectOrNull(name: String): JsonObject? {
+        val element = get(name) ?: return null
+        return if (element.isJsonObject) element.asJsonObject else null
     }
 
     /** 兼容旧键名 + 补齐缺省值；就地修改传入的 JsonObject。 */

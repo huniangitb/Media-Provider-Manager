@@ -2,10 +2,11 @@
  * JNI bridge for fetching config from injector via UDS broadcast.
  *
  * 1) Connects to injector's UDS (SOCK_DGRAM, CONFIG_BROADCAST_SOCKET)
- * 2) Sends "GET" command
- * 3) Receives raw response JSON (object with templates array)
+ * 2) Sends a command ("GET" for templates, "STATIC" for the switches)
+ * 3) Receives raw response JSON (GET: object with templates array)
  * 4) Extracts & transforms the templates array to module-compatible format
- * 5) Returns a clean JSON array string that Template.GSON can parse directly
+ * 5) Returns a clean JSON array string that Template.GSON can parse directly;
+ *    a response without a templates array (STATIC) is returned unchanged
  *
  * Transformations:
  *   - Extract templates array from outer object (bracket counting)
@@ -424,10 +425,17 @@ Java_me_gm_cleaner_plugin_xposed_NativeConfigBridge_nativeFetchConfig(
 
     LOGD("recv OK: %zd bytes, preview: %.200s", n, raw);
 
-    // 5) Extract templates array
+    // 5) Extract templates array. Payloads without one (STATIC reports the
+    //    switches and the raw rule files) are handed back untouched, so the
+    //    caller can read the fields they carry.
     char *templates = extract_templates_array(raw);
+    if (!templates) {
+        LOGD("no templates array, returning the payload as received");
+        jstring whole = (*env)->NewStringUTF(env, raw);
+        free(raw);
+        return whole;
+    }
     free(raw);
-    if (!templates) { LOGE("extract failed"); return NULL; }
     LOGD("extracted: %s", templates);
 
     // 6) Transform: rename + strip fields

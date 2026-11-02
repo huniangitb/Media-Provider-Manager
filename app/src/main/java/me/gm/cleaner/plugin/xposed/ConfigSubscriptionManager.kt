@@ -73,14 +73,18 @@ class ConfigSubscriptionManager(
                             try {
                                 subscribeStatus = "active"
                                 RemoteConfigLogBuffer.log("Subscribe received: $json")
-                                val parsed = TemplateCompat.parse(json)
+                                // 推送载荷与 GET 一样不带全局注入开关，按 STATIC 的当前值补齐
+                                val body = TemplateCompat.applyGlobalInject(
+                                    json, RemoteConfigFetcher.fetchGlobalInjectSwitch()
+                                )
+                                val parsed = TemplateCompat.parse(body)
                                 RemoteConfigLogBuffer.log("Subscribe parsed ${parsed.size} templates")
 
                                 remoteFile.parentFile?.mkdirs()
-                                remoteFile.writeText(json)
+                                remoteFile.writeText(body)
                                 RemoteConfigLogBuffer.log("Subscribe cache written: ${remoteFile.length()} bytes")
 
-                                cachedContent = json
+                                cachedContent = body
                                 cachedTemplates = parsed
                                 lastPullTimestamp = System.currentTimeMillis()
                                 lastError = null

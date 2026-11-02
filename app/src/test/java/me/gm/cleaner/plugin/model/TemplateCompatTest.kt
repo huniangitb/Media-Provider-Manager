@@ -2,6 +2,7 @@ package me.gm.cleaner.plugin.model
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -205,6 +206,70 @@ class TemplateCompatTest {
         assertEquals("legacy", reparsed.templateName)
         assertEquals(listOf("/DCIM/Private"), reparsed.filterPath)
         assertTrue(reparsed.globalInject)
+    }
+
+    @Test
+    fun globalInjectSwitchIsReadFromStaticPayload() {
+        val staticOn = """
+            {
+              "type": "static",
+              "global": { "switches": { "global_inject": "ON", "sandbox": "OFF" }, "hide_rules": [] }
+            }
+        """
+        val staticOff = """
+            {
+              "type": "static",
+              "global": { "switches": { "global_inject": "OFF", "sandbox": "ON" } }
+            }
+        """
+        assertEquals(true, TemplateCompat.globalInjectFromStatic(staticOn))
+        assertEquals(false, TemplateCompat.globalInjectFromStatic(staticOff))
+    }
+
+    @Test
+    fun globalInjectSwitchIsUnknownWhenPayloadLacksIt() {
+        // GET 载荷里只有模板，没有 switches；旧广播也可能整段缺 global
+        assertNull(TemplateCompat.globalInjectFromStatic("""[{"template_name":"GLOBAL","global_inject":false}]"""))
+        assertNull(TemplateCompat.globalInjectFromStatic("""{"type":"get","templates":[]}"""))
+        assertNull(TemplateCompat.globalInjectFromStatic("""{"global":{"switches":{"global_inject":false}}}"""))
+        assertNull(TemplateCompat.globalInjectFromStatic("not json"))
+        assertNull(TemplateCompat.globalInjectFromStatic(null))
+    }
+
+    @Test
+    fun globalInjectSwitchOverwritesOnlyWildcardTemplates() {
+        val payload = """
+            [
+              {
+                "template_name": "GLOBAL",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "global_inject": false,
+                "hide_paths": ["/Pictures"]
+              },
+              {
+                "template_name": "com.app.a:0",
+                "hook_operation": ["query"],
+                "apply_to_app": ["com.app.a"],
+                "global_inject": false
+              }
+            ]
+        """
+        val rewritten = TemplateCompat.parse(TemplateCompat.applyGlobalInject(payload, true))
+        assertEquals(2, rewritten.size)
+        // 全局模板跟随开关：ON → 对所有应用生效
+        assertTrue(rewritten.first { it.templateName == "GLOBAL" }.globalInject)
+        // 应用模板的注入与否由应用段决定，不受全局开关影响
+        assertFalse(rewritten.first { it.templateName == "com.app.a:0" }.globalInject)
+
+        val off = TemplateCompat.parse(TemplateCompat.applyGlobalInject(payload, false))
+        assertFalse(off.first { it.templateName == "GLOBAL" }.globalInject)
+    }
+
+    @Test
+    fun unknownGlobalInjectSwitchKeepsDocumentUntouched() {
+        val payload = """[{"template_name":"GLOBAL","apply_to_app":["*"],"global_inject":false}]"""
+        assertEquals(payload, TemplateCompat.applyGlobalInject(payload, null))
     }
 
     @Test
