@@ -29,6 +29,18 @@ class TemplatesJsonFileSpImpl(src: File) : JsonFileSpImpl(src) {
         Templates(what)
     }
 
+    /**
+     * 重新从磁盘读取规则文件并重建 [templates]。
+     *
+     * [JsonFileSpImpl.read] 带内容缓存，外部删除或改写文件不会自己传导进来；刷新时必须显式作废缓存再重读。
+     * 这里只重建本地部分，远程模板由 `ManagerService.refreshTemplates` 合并。
+     */
+    @Synchronized
+    override fun reload() {
+        super.reload()
+        templates = parseTemplates(read())
+    }
+
     override fun write(what: String) {
         super.write(what)
         // Clear cache; the caller (ManagerService.writeSp) reassigns

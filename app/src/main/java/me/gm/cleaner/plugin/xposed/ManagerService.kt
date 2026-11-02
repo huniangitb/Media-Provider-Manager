@@ -601,6 +601,53 @@ class ManagerService : IManagerService.Stub() {
         return success
     }
 
+    /**
+     * 从磁盘重读全部持久化状态并重建模板。
+     *
+     * 设置（root）、本地模板（rule）与远程缓存（rule_remote）都在内存里留了一份解析结果或原始内容，
+     * 外部删除或改写文件不会自己传导进来，必须显式重读。设置先重读并立刻套用，
+     * 否则订阅、熔断、事件补扫等仍按旧值走；模板重读之后再统一重建合并视图。
+     * 远程缓存文件是远程配置的唯一持久化来源，文件缺失即等于没有远程配置，
+     * 订阅侧快照（refreshTemplates 优先读它）必须一起清，否则仍会拿到旧模板。
+     * 自动同步开启时再向 injector 拉一次，保证与最新广播一致。
+     */
+    override fun reloadFromDisk(): Boolean {
+        enforceCallerPermission()
+        RemoteConfigLogBuffer.log("=== reloadFromDisk called from client ===")
+
+        rootSp.reload()
+        applyCircuitBreakerPreferences()
+        applyRemoteAutoSyncPreference()
+        applyFuseEventPreference()
+        recordWriter?.setEnabled(usageRecordPreferenceEnabled())
+        RemoteConfigLogBuffer.log("Root preferences reloaded, auto sync: ${remoteAutoSyncEnabled()}")
+
+        ruleSp.reload()
+        RemoteConfigLogBuffer.log("Local templates reloaded: ${ruleSp.templates.values.size}")
+
+        val fetcher = remoteConfigFetcher
+        if (fetcher == null) {
+            RemoteConfigLogBuffer.log("ERROR: remoteConfigFetcher not initialized")
+            refreshTemplates()
+            return false
+        }
+
+        val loadedFromFile = fetcher.reloadFromFile()
+        if (!loadedFromFile) {
+            ConfigSubscriptionManager.clearCachedTemplates()
+        }
+        refreshTemplates()
+        RemoteConfigLogBuffer.log(
+            "Reloaded from cache: $loadedFromFile, subscription snapshot cleared: ${!loadedFromFile}"
+        )
+
+        if (remoteAutoSyncEnabled()) {
+            RemoteConfigLogBuffer.log("Auto sync enabled, pulling after reload")
+            triggerRemotePull()
+        }
+        return true
+    }
+
     override fun getRemoteConfigStatus(): String? {
         enforceCallerPermission()
         val fetcher = remoteConfigFetcher ?: return """{"lastPull":0,"error":"not initialized","templateCount":0}"""

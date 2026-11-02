@@ -220,6 +220,18 @@ class BinderViewModel @Inject constructor(
     fun triggerRemotePull(): Boolean =
         serviceCall("triggerRemotePull") { triggerRemotePull() } ?: false
 
+    /**
+     * 让模块重读设置、本地规则与远程配置缓存并重建模板（不主动拉取，自动同步由模块侧处理）。
+     *
+     * 重读后同步客户端缓存，界面上的设置与模板才会跟着变；远程子系统未就绪时设置与本地模板仍已重读。
+     */
+    fun reloadFromDisk(): Boolean {
+        val reloaded = serviceCall("reloadFromDisk") { reloadFromDisk() } ?: false
+        readRootSp()
+        readTemplateSp()
+        return reloaded
+    }
+
     fun getRemoteConfigStatus(): String? =
         serviceCall("getRemoteConfigStatus") { getRemoteConfigStatus() }
 

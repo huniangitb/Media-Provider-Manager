@@ -319,4 +319,61 @@ class RemoteConfigFetcher(
             RemoteConfigLogBuffer.log("Corrupted cache file cleared")
         }
     }
+
+    /**
+     * 重读本地缓存文件，让内存中的远程模板与磁盘内容一致。
+     *
+     * 与 [restoreFromFile] 的区别：文件被删除或内容为空时清空内存缓存，而不是保留旧值，
+     * 供「缓存文件被清掉后立刻回到无远程配置」的刷新路径使用。
+     *
+     * @return true 表示从文件读到了模板；false 表示文件不存在或为空，缓存已清空。
+     */
+    @Synchronized
+    fun reloadFromFile(): Boolean {
+        RemoteConfigLogBuffer.log("=== Reload from cache file ===")
+        remoteSp.invalidateCache()
+        if (!remoteFile.exists()) {
+            RemoteConfigLogBuffer.log("Cache file missing, clearing in-memory templates")
+            clearCache()
+            return false
+        }
+        val body: String = try {
+            remoteSp.read() ?: ""
+        } catch (e: Exception) {
+            RemoteConfigLogBuffer.log("Cache read FAILED: ${e.javaClass.simpleName}: ${e.message}")
+            clearCache()
+            return false
+        }
+        RemoteConfigLogBuffer.log("Cache file size: ${body.length} chars")
+        if (body.isBlank()) {
+            RemoteConfigLogBuffer.log("Cache file is empty, clearing in-memory templates")
+            clearCache()
+            return false
+        }
+        return try {
+            cachedContent = body
+            cachedTemplates = TemplateCompat.parse(body)
+            lastError = null
+            notifyTemplatesChanged()
+            RemoteConfigLogBuffer.log("Reloaded ${cachedTemplates.size} templates from cache")
+            true
+        } catch (e: Exception) {
+            val preview = body.take(200)
+            RemoteConfigLogBuffer.log(
+                "Cache reload FAILED: ${e.javaClass.simpleName}: ${e.message} | preview: $preview"
+            )
+            L.e("RemoteConfigFetcher", "reload failed", e)
+            // 损坏的内容留在文件里会让每次刷新都失败，按损坏缓存处理
+            remoteSp.write("")
+            clearCache()
+            lastError = "本地缓存损坏，已自动清除"
+            false
+        }
+    }
+
+    private fun clearCache() {
+        cachedContent = null
+        cachedTemplates = emptyList()
+        notifyTemplatesChanged()
+    }
 }

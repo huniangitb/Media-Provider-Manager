@@ -77,6 +77,17 @@ open class JsonFileSpImpl(src: File) : SharedPreferencesWrapper() {
         return contentCache
     }
 
+    /**
+     * 重新从磁盘读取并重建 [delegate]，作废内容缓存。
+     *
+     * [read] 带内容缓存，外部删除或改写文件不会自己传导进来；文件缺失或为空时按默认设置重建。
+     */
+    @Synchronized
+    open fun reload() {
+        invalidateCache()
+        delegate = parseDelegate(read())
+    }
+
     @Synchronized
     open fun write(what: String) {
         validateContent(what)

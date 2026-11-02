@@ -51,4 +51,14 @@ interface IManagerService {
 
     /** FUSE 事件补扫状态（JSON：running / connected / events / writeDone / writeDenied / scans / dropped / cache） */
     String getFuseEventStatus() = 47;
+
+    /**
+     * 从磁盘重读全部持久化状态：设置 root、本地模板 rule、远程缓存 rule_remote，
+     * 随后重建 hook 侧模板，不主动向 injector 拉取。
+     *
+     * 任一文件被删除或清空时按该来源没有内容处理（设置回到默认值）；
+     * 自动同步开启时由模块侧顺带拉取一次。
+     * 返回 false 表示远程配置子系统未就绪（设置与本地模板仍会按磁盘内容重建）。
+     */
+    boolean reloadFromDisk() = 48;
 }

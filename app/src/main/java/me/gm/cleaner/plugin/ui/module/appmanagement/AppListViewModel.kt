@@ -139,6 +139,19 @@ class AppListViewModel(
         }
     }
 
+    /**
+     * 首页刷新：先让模块重读磁盘上的设置与模板（root / rule / rule_remote），再重载应用列表。
+     *
+     * 列表本身不依赖模板数据，重读失败不影响列表加载。
+     */
+    fun refresh() {
+        viewModelScope.launch {
+            _appsFlow.value = AppListState.Loading(0, currentVisibleList())
+            withContext(Dispatchers.IO) { binderViewModel.reloadFromDisk() }
+            load()
+        }
+    }
+
     fun update() {
         viewModelScope.launch {
             if (!isLoading) {

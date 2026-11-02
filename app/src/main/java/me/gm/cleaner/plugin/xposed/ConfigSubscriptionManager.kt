@@ -167,5 +167,17 @@ class ConfigSubscriptionManager(
         var subscribeStatus: String = "idle"  // idle | starting | active | failed
         @Volatile
         var subscribeGen: Int = 0            // 代数计数器，防旧协程覆盖新订阅状态
+
+        /**
+         * 清空订阅侧缓存的模板。
+         *
+         * 订阅活跃时 refreshTemplates() 优先读这里的快照，缓存文件被删除或清空后
+         * 两边必须一起清，否则界面与 hook 仍会拿到已不存在的远程配置。
+         */
+        fun clearCachedTemplates() {
+            cachedContent = null
+            cachedTemplates = emptyList()
+            lastError = null
+        }
     }
 }

@@ -94,7 +94,7 @@ fun AppListScreen(
                         viewModel.queryText = ""
                     }
                 },
-                onRefresh = { viewModel.load() },
+                onRefresh = { viewModel.refresh() },
             )
         },
     ) { paddingValues ->
@@ -140,7 +140,7 @@ fun AppListScreen(
                         paddingValues = paddingValues,
                         showRuleCount = showRuleCount,
                         pullToRefreshState = pullToRefreshState,
-                        onRefresh = { viewModel.load() },
+                        onRefresh = { viewModel.refresh() },
                         onAppClick = onAppClick,
                     )
                 }
@@ -152,7 +152,7 @@ fun AppListScreen(
                     paddingValues = paddingValues,
                     showRuleCount = showRuleCount,
                     pullToRefreshState = pullToRefreshState,
-                    onRefresh = { viewModel.load() },
+                    onRefresh = { viewModel.refresh() },
                     onAppClick = onAppClick,
                 )
             }
