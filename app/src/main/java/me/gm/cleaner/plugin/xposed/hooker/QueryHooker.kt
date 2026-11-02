@@ -36,6 +36,7 @@ import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.ServiceHolder
+import me.gm.cleaner.plugin.xposed.util.FilteringCursor
 import me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper
 import java.util.function.Consumer
 import java.util.function.Function
@@ -160,10 +161,26 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
 
         val c = executeQuery(service, qb, helper, table, uri, query, dataProjection, signal)
         if (c == null) {
-            // 过滤条件被 MediaProvider 拒绝（列不存在 / SQL 语法差异）：退回原始查询，
-            // 宁可这次漏过滤，也不能让应用完全查不了库。
-            L.e("QueryHooker", "qb.query failed, falling back to the unfiltered query. uri=$uri, callingPackage=$callingPkg")
-            return chain.proceed()
+            // 下推失败（provider 刚启动时数据库还没就绪、或 QueryBuilder 拒绝这条条件）。
+            // 这个分支以前直接退回原始查询，等于让被规则拦下的行全部漏出去；
+            // 现在退回「不过滤的查询 + 结果集行级过滤」，只是分页精度差一点，不会漏。
+            if (sqlFilter == null) {
+                L.e("QueryHooker", "qb.query failed, falling back to the unfiltered query. uri=$uri, callingPackage=$callingPkg")
+                return chain.proceed()
+            }
+            L.e("QueryHooker", "qb.query failed, filtering the result set instead. uri=$uri, callingPackage=$callingPkg")
+            val fallbackArgs = chain.getArgs().toMutableList()
+            if (fallbackArgs.size < 3) return chain.proceed()
+            fallbackArgs[1] = dataProjection
+            fallbackArgs[2] = unfilteredQuery
+            val unfiltered = try {
+                chain.proceed(fallbackArgs.toTypedArray()) as? Cursor
+            } catch (t: Throwable) {
+                L.e("QueryHooker", "row filtering fallback failed", t)
+                null
+            } ?: return chain.proceed()
+            val filtered = FilteringCursor(unfiltered, scopedTemplates, table)
+            return if (redirectMappings.isNotEmpty()) RedirectCursorWrapper(filtered, redirectMappings) else filtered
         }
 
         // 过滤已经下推到 SQL：此时的空结果是「全被拦截」，不能 proceed（proceed 会跑未过滤的原始查询）
@@ -417,6 +434,7 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
             else -> null
         }
     } catch (t: Throwable) {
+        L.e("QueryHooker", "qb.query threw for $uri", t)
         null
     }
 

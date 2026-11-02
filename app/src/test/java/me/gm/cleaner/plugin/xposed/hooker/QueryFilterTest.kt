@@ -496,6 +496,31 @@ class QueryFilterTest {
         )
     }
 
+    @Test
+    fun rejectsSampleFollowsThePushedDownPathRules() {
+        val templates = listOf(template(filterPath = listOf("/Pictures")))
+        val table = MediaTables.IMAGES_MEDIA
+
+        assertTrue(QueryFilter.rejectsSample(templates, table, "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1))
+        assertTrue(QueryFilter.rejectsSample(templates, table, "/storage/emulated/0/Pictures/sub/b.png", "image/png", 1))
+        assertFalse(QueryFilter.rejectsSample(templates, table, "/storage/emulated/0/DCIM/a.jpg", "image/jpeg", 1))
+        // 目录边界：同前缀的兄弟目录不算命中
+        assertFalse(QueryFilter.rejectsSample(templates, table, "/storage/emulated/0/Pictures2/a.jpg", "image/jpeg", 1))
+        // 行没有路径时无法判定，按不拦截处理
+        assertFalse(QueryFilter.rejectsSample(templates, table, null, "image/jpeg", 1))
+    }
+
+    @Test
+    fun rejectsSampleKeepsAllowedPathsAndRejectsSandboxRows() {
+        val allowed = listOf(
+            template(enableSandbox = true, allowPaths = listOf("/storage/emulated/0/Pictures")),
+        )
+        val table = MediaTables.IMAGES_MEDIA
+
+        assertFalse(QueryFilter.rejectsSample(allowed, table, "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1))
+        assertTrue(QueryFilter.rejectsSample(allowed, table, "/storage/emulated/0/DCIM/a.jpg", "image/jpeg", 1))
+    }
+
     private fun template(
         permittedMediaTypes: List<Int>? = null,
         filterPath: List<String>? = null,
