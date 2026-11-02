@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 路径匹配工具的回归测试。
@@ -106,6 +107,41 @@ class FileUtilsTest {
         val rule = FileUtils.normalizePath("/storage/emulated/0/DCIM/")
         assertTrue(FileUtils.contains(rule, "/storage/emulated/0/DCIM/photo.jpg"))
         assertFalse(FileUtils.contains(rule, "/storage/emulated/0/DCIM2/photo.jpg"))
+    }
+
+    // ------------------------------------------------------------ ensureParentDir
+
+    @Test
+    fun ensureParentDirAcceptsExistingDirectory() {
+        val root = Files.createTempDirectory("nsp-ensure").toFile()
+        val target = File(root, "Pictures/Taobao/tb.png")
+        target.parentFile!!.mkdirs()
+        assertTrue(FileUtils.ensureParentDir(target.path))
+        assertTrue(target.parentFile!!.isDirectory)
+    }
+
+    @Test
+    fun ensureParentDirCreatesMissingDirectory() {
+        // 重定向目标目录由第一次写入顺带建出来，不必用户先手动 mkdir
+        val root = Files.createTempDirectory("nsp-ensure").toFile()
+        val target = File(root, "Pictures/Taobao/tb.png")
+        assertTrue(FileUtils.ensureParentDir(target.path))
+        assertTrue(target.parentFile!!.isDirectory)
+    }
+
+    @Test
+    fun ensureParentDirFailsWhenParentPathIsAFile() {
+        // 建不出来时报 false，调用方据此回退原路径，而不是硬改写落点
+        val root = Files.createTempDirectory("nsp-ensure").toFile()
+        val blocking = File(root, "Pictures").apply { writeText("not a dir") }
+        val target = File(blocking, "Taobao/tb.png")
+        assertFalse(FileUtils.ensureParentDir(target.path))
+        assertFalse(File(blocking, "Taobao").exists())
+    }
+
+    @Test
+    fun ensureParentDirWithoutParentIsTriviallyReady() {
+        assertTrue(FileUtils.ensureParentDir("tb.png"))
     }
 
     @Test

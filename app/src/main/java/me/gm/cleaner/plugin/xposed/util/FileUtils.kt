@@ -29,6 +29,24 @@ object FileUtils {
                 child.startsWith(parent + File.separator, true)
 
     /**
+     * 确保 [path] 的父目录存在，返回父目录是否可用。
+     *
+     * 重定向只做字符串替换，落盘方（MediaProvider）不会替调用方建目录：目标父目录不存在时
+     * 写入必然失败，且失败点埋在系统代码里、调用方只能看到「保存失败」。所以改写落点之前
+     * 先把父目录准备好；建不出来（父级是普通文件、无权限等）就返回 false，由调用方回退原路径。
+     *
+     * 任何 IO 异常都收敛成 false，绝不让准备目录这件事把插入流程打断。
+     */
+    internal fun ensureParentDir(path: String): Boolean {
+        val parent = File(path).parentFile ?: return true
+        return try {
+            parent.isDirectory || parent.mkdirs()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * 规范化路径：去掉 "." / ".." / 重复分隔符与结尾分隔符。
      * 与上游 e8d527a 的实现保持一致，供规则匹配（QueryFilter 等）复用。
      */

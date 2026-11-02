@@ -31,6 +31,7 @@ import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.util.FileUtils as NspFileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
 import java.util.*
@@ -154,11 +155,20 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
                 }
             } catch (_: Exception) {}
 
-            // 重定向：只应用当前应用自己的模板，改写 values[DATA] 为 target
+            // 重定向：只应用当前应用自己的模板，改写 values[DATA] 为 target。
+            // 落盘方不会替我们建目录，目标父目录建不出来时保持原路径——
+            // 让这次插入按原语义落盘，而不是悄悄写失败。
             try {
                 val redirectData = templates.resolveRedirect(applicableTemplates, data)
-                if (redirectData != data) {
-                    values.put(MediaStore.MediaColumns.DATA, redirectData)
+                when {
+                    redirectData == data -> {}
+                    NspFileUtils.ensureParentDir(redirectData) -> {
+                        values.put(MediaStore.MediaColumns.DATA, redirectData)
+                    }
+                    else -> L.e(
+                        "InsertHooker",
+                        "重定向目标目录不可用，保持原路径: $data -> $redirectData"
+                    )
                 }
             } catch (_: Exception) {}
         }
