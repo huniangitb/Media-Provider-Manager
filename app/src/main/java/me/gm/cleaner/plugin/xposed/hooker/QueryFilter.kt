@@ -120,8 +120,10 @@ internal object QueryFilter {
         return when (effective.size) {
             0 -> Condition(DENY_ALL)
             1 -> effective.first()
+            // 结果会被当成一个整体再与其它层 AND，必须自带括号：
+            // 否则 "a AND b OR c" 会按 AND 优先解析，c 直接绕开前面所有条件
             else -> Condition(
-                clause = effective.joinToString(" OR ") { it.clause },
+                clause = effective.joinToString(" OR ", "(", ")") { it.clause },
                 arguments = effective.flatMap { it.arguments },
             )
         }
@@ -134,7 +136,7 @@ internal object QueryFilter {
             0 -> null
             1 -> conditions.first()
             else -> Condition(
-                clause = conditions.joinToString(" AND ") { it.clause },
+                clause = conditions.joinToString(" AND ", "(", ")") { it.clause },
                 arguments = conditions.flatMap { it.arguments },
             )
         }

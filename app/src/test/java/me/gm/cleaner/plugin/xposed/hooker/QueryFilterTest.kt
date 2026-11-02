@@ -239,7 +239,7 @@ class QueryFilterTest {
             MediaTables.FILES,
         )!!
 
-        assertEquals("(media_type IN (?)) AND (media_type IN (?))", filter.clause)
+        assertEquals("((media_type IN (?)) AND (media_type IN (?)))", filter.clause)
         assertEquals(listOf("1", "3"), filter.arguments)
     }
 
@@ -519,6 +519,58 @@ class QueryFilterTest {
 
         assertFalse(QueryFilter.rejectsSample(allowed, table, "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1))
         assertTrue(QueryFilter.rejectsSample(allowed, table, "/storage/emulated/0/DCIM/a.jpg", "image/jpeg", 1))
+    }
+
+    @Test
+    fun severalAllowPathsInALowerScopeDoNotLeakPastAppHide() {
+        // 应用段 HIDE 三个目录，全局段沙盒只留三条 ALLOW：低层的 OR 链必须整体作为一个条件
+        // 与上层 AND 结合，否则 SQL 的 AND 优先级会让后两条 ALLOW 直接绕开应用段的 HIDE
+        val appRule = template(
+            filterPath = listOf("/Pictures", "/Download", "/DCIM"),
+            applyToApp = listOf("com.example.app"),
+        ).copy(source = Template.SOURCE_REMOTE)
+        val globalRule = template(
+            enableSandbox = true,
+            allowPaths = listOf("/Pictures", "/Download", "/DCIM"),
+            applyToApp = listOf("*"),
+        ).copy(source = Template.SOURCE_REMOTE)
+
+        val filter = QueryFilter.build(listOf(appRule, globalRule), MediaTables.FILES)!!
+
+        assertFalse(hasTopLevelOr(filter.clause))
+        // 三条 HIDE 与三条 ALLOW 各两个参数
+        assertEquals(12, filter.arguments.size)
+    }
+
+    @Test
+    fun severalAllowPathsStayOneGroupedCondition() {
+        val filter = QueryFilter.build(
+            listOf(
+                template(
+                    enableSandbox = true,
+                    allowPaths = listOf("/Pictures", "/Download", "/DCIM"),
+                ),
+            ),
+            MediaTables.FILES,
+        )!!
+
+        assertFalse(hasTopLevelOr(filter.clause))
+        assertEquals(6, filter.arguments.size)
+    }
+
+    /** 顶层（括号外）出现 OR 说明条件没有被整体括起来，会被 SQL 的 AND 优先级拆开 */
+    private fun hasTopLevelOr(clause: String): Boolean {
+        var depth = 0
+        var index = 0
+        while (index < clause.length) {
+            when (clause[index]) {
+                '(' -> depth++
+                ')' -> depth--
+                ' ' -> if (depth == 0 && clause.startsWith(" OR ", index)) return true
+            }
+            index++
+        }
+        return false
     }
 
     private fun template(
