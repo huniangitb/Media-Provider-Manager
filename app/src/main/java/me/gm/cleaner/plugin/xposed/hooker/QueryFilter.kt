@@ -19,7 +19,9 @@ package me.gm.cleaner.plugin.xposed.hooker
 import android.provider.MediaStore.Files.FileColumns
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.Templates
+import me.gm.cleaner.plugin.model.sandboxDisabledByExplicitTemplate
 import me.gm.cleaner.plugin.model.sandboxEffective
+import me.gm.cleaner.plugin.model.scopedGroups
 import me.gm.cleaner.plugin.xposed.util.FileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 
@@ -41,16 +43,18 @@ internal data class SqlSelection(
  * 第 N 页可能不足页长，被过滤掉的行会让后面的行提前出现（漏行）。
  * 把条件合进 query Bundle 的 QUERY_ARG_SQL_SELECTION 后，分页作用在过滤后的结果集上。
  *
- * 语义必须与 [Templates.applyTemplates] 一致（优先级从上到下）：
- * 1. allowPaths 命中 → 放行，任何模板的拒绝规则都不再生效；
- * 2. enableSandbox → 拒绝所有，除非命中 allowPaths；
- * 3. 否则「任一模板拒绝即拦截」：permittedMediaTypes 不含该行类型，或 filterPath 命中该行路径。
+ * 语义必须与 [Templates.applyTemplates] 一致：按作用域从高到低（应用专属 → 全局）逐层裁决，
+ * 每一层的判定顺序是
+ * 1. allowPaths 命中 → 这一层放行，本层其它拒绝规则不再生效；
+ * 2. enableSandbox → 这一层拒绝所有，只留本层 allowPaths；
+ * 3. 否则这一层有拒绝规则就拦截（permittedMediaTypes 不含该行类型，或 filterPath 命中该行路径），
+ *    没有规则涉及这一行则交给更低的作用域。
  *
- * 用「保留条件」（keep）来表达：
+ * 用「保留条件」（keep）递归表达：
  * ```
- * keep = allowPaths 命中 OR (所有模板的「不拒绝」条件 AND 起来)
+ * keep(第 i 层) = 本层 allowPaths 命中 OR (本层「不拒绝」条件 AND keep(第 i+1 层))
  * ```
- * 沙盒 / 固定媒体类型表全拒时，keep 退化成「allowPaths 命中」，没有 allowPaths 就是常量 `0`。
+ * 全部层都不拦截时 keep 退化成常量 true（返回 null 不过滤），整层全拒且没有 allowPaths 时是 `0`。
  */
 internal object QueryFilter {
 
@@ -62,74 +66,78 @@ internal object QueryFilter {
     fun build(templates: List<Template>, table: Int): SqlSelection? {
         if (templates.isEmpty()) return null
         val capabilities = capabilitiesFor(table)
-        // 没有 _data 列就表达不了路径条件；引用了不存在的列会让整条 query 抛异常（反而绕过过滤）
-        val allowClauses = if (capabilities?.hasDataColumn == true) {
-            allowConditions(templates)
-        } else {
-            emptyList()
-        }
-
-        // 沙盒：只有 allowPaths 内的行能留下，其它条件都无关紧要
-        if (isSandboxEffective(templates)) return allowOnly(allowClauses)
-
         // 未纳入映射的表（genres/albums/artists 等元数据表）：路径与媒体类型都表达不了。
-        // 唯一能安全表达的是「全拒」语义（常量 false 对任何表都合法）。
-        if (capabilities == null) return null
-
-        val keepConditions = mutableListOf<Condition>()
-        var rejectsEverything = false
-        for (template in templates) {
-            val permitted = permittedTypes(template)
-            if (permitted != null) {
-                when (capabilities.mediaTypeStrategy) {
-                    MediaTypeStrategy.COLUMN -> keepConditions += Condition(
-                        clause = "(${FileColumns.MEDIA_TYPE} IN (${placeholders(permitted.size)}))",
-                        arguments = permitted.map { it.toString() },
-                    )
-
-                    MediaTypeStrategy.FIXED -> {
-                        val fixedMediaType = capabilities.fixedMediaType
-                        if (fixedMediaType == null || fixedMediaType !in permitted) {
-                            rejectsEverything = true
-                        }
-                    }
-
-                    MediaTypeStrategy.UNSUPPORTED -> Unit
-                }
-            }
-            if (capabilities.hasDataColumn) {
-                template.filterPath.orEmpty()
-                    .map { resolveRulePath(it) }
-                    .distinct()
-                    .forEach { keepConditions += notUnderCondition(it) }
+        // 唯一能安全表达的是「全拒」语义（常量 false 对任何表都合法），而全拒只可能来自沙盒。
+        if (capabilities == null) {
+            return if (isSandboxEffective(templates)) {
+                SqlSelection(DENY_ALL, emptyList(), filtersMediaTypes = false)
+            } else {
+                null
             }
         }
-
-        // 「固定媒体类型的表 + 模板不允许该类型」等价于全拒，keep 退化成 allowPaths
-        if (rejectsEverything) return allowOnly(allowClauses)
-
-        // 只有 allowPaths / 重定向规则：没有任何行会被拒绝，不需要 SQL 过滤
-        if (keepConditions.isEmpty()) return null
-
-        val filtersMediaTypes = !templates.any { template ->
+        val scopes = scopeFilters(templates, capabilities)
+        val clause = keepCondition(scopes) ?: return null
+        // 整份模板全拒（沙盒且没有 allowPaths / 固定类型表不允许该类型）时退化成常量 false
+        if (clause.clause == DENY_ALL) {
+            return SqlSelection(DENY_ALL, emptyList(), filtersMediaTypes = false)
+        }
+        // 沙盒 / 固定媒体类型表全拒时，类型限制没法用「保留哪些类型」表达
+        val rejectsAll = scopes.any { it.rejectsAll }
+        val filtersMediaTypes = !rejectsAll && !templates.any { template ->
             permittedTypes(template) != null &&
                     capabilities.mediaTypeStrategy == MediaTypeStrategy.UNSUPPORTED
         }
-        if (allowClauses.isEmpty()) {
-            return SqlSelection(
-                clause = keepConditions.joinToString(" AND ") { it.clause },
-                arguments = keepConditions.flatMap { it.arguments },
-                filtersMediaTypes = filtersMediaTypes,
+        return SqlSelection(clause.clause, clause.arguments, filtersMediaTypes)
+    }
+
+    /**
+     * 逐层编译 keep 表达式；返回 null 表示「这份模板不会拦截任何行」。
+     *
+     * 每一层先看自己的 allowPaths，否则本层的「不拒绝」条件要与更低层的结果同时成立。
+     */
+    private fun keepCondition(scopes: List<ScopeFilter>, index: Int = 0): Condition? {
+        if (index >= scopes.size) return null
+        val scope = scopes[index]
+        val allows = orConditions(scope.allows)
+        // 整层拒绝（沙盒 / 固定媒体类型的表不允许该类型）：只剩本层 allowPaths
+        if (scope.rejectsAll) return allows
+        val deeper = keepCondition(scopes, index + 1)
+        val keep = andConditions(scope.keep + listOfNotNull(deeper)) ?: return null
+        // 本层放行优先：命中的行不受本层与更低层的拒绝条件约束
+        return if (allows.clause == DENY_ALL) {
+            keep
+        } else {
+            Condition(
+                clause = "(${allows.clause}) OR (${keep.clause})",
+                arguments = allows.arguments + keep.arguments,
             )
         }
-        // allowPaths 放行优先：命中放行路径的行不受任何拒绝条件约束
-        return SqlSelection(
-            clause = "(${allowClauses.joinToString(" OR ") { it.clause }}) OR " +
-                    "(${keepConditions.joinToString(" AND ") { it.clause }})",
-            arguments = allowClauses.flatMap { it.arguments } +
-                    keepConditions.flatMap { it.arguments },
-            filtersMediaTypes = filtersMediaTypes,
-        )
+    }
+
+    /** OR 组合；空列表 = 常量 false（[DENY_ALL]） */
+    private fun orConditions(conditions: List<Condition>): Condition {
+        val effective = conditions.filterNot { it.clause == DENY_ALL }
+        return when (effective.size) {
+            0 -> Condition(DENY_ALL)
+            1 -> effective.first()
+            else -> Condition(
+                clause = effective.joinToString(" OR ") { it.clause },
+                arguments = effective.flatMap { it.arguments },
+            )
+        }
+    }
+
+    /** AND 组合；空列表 = 常量 true（返回 null，不产生条件） */
+    private fun andConditions(conditions: List<Condition>): Condition? {
+        if (conditions.any { it.clause == DENY_ALL }) return Condition(DENY_ALL)
+        return when (conditions.size) {
+            0 -> null
+            1 -> conditions.first()
+            else -> Condition(
+                clause = conditions.joinToString(" AND ") { it.clause },
+                arguments = conditions.flatMap { it.arguments },
+            )
+        }
     }
 
     /** 把 [filter] 合到调用方自己的 selection 后面，参数顺序保持不变。 */
@@ -169,32 +177,41 @@ internal object QueryFilter {
     ): Boolean {
         if (templates.isEmpty()) return false
         val capabilities = capabilitiesFor(table)
-        val allowListed = capabilities?.hasDataColumn == true && data != null &&
-                templates.any { template ->
-                    template.allowPaths.orEmpty().any { containsPath(it, data) }
-                }
-        if (allowListed) return false
-        if (isSandboxEffective(templates)) return true
-        if (capabilities == null) return false
-
+        // 未纳入映射的表表达不了路径与媒体类型，只剩沙盒的全拒语义
+        if (capabilities == null) return isSandboxEffective(templates)
         val mediaTypeValue = mediaType ?: MimeUtils.resolveMediaType(mimeType)
-        return templates.any { template ->
-            val permitted = permittedTypes(template)
-            val typeRejected = when {
-                permitted == null -> false
-                capabilities.mediaTypeStrategy == MediaTypeStrategy.COLUMN ->
-                    mediaTypeValue !in permitted
-
-                capabilities.mediaTypeStrategy == MediaTypeStrategy.FIXED -> {
-                    val fixedMediaType = capabilities.fixedMediaType
-                    fixedMediaType == null || fixedMediaType !in permitted
-                }
-
-                else -> false
+        val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        // 与 [build] 同一套作用域顺序：由高到低，第一个表态的作用域决定结果
+        for (scope in templates.scopedGroups()) {
+            val allowListed = capabilities.hasDataColumn && data != null &&
+                    scope.any { template ->
+                        template.allowPaths.orEmpty().any { containsPath(it, data) }
+                    }
+            if (allowListed) return false
+            val globalScope = scope.any { it.applyToApp?.contains("*") == true }
+            if (scope.any { it.enableSandbox } && !(globalScope && globalSandboxOverridden)) {
+                return true
             }
-            typeRejected || (capabilities.hasDataColumn &&
-                    template.filterPath.orEmpty().any { containsPath(it, data) })
+            val rejected = scope.any { template ->
+                val permitted = permittedTypes(template)
+                val typeRejected = when {
+                    permitted == null -> false
+                    capabilities.mediaTypeStrategy == MediaTypeStrategy.COLUMN ->
+                        mediaTypeValue !in permitted
+
+                    capabilities.mediaTypeStrategy == MediaTypeStrategy.FIXED -> {
+                        val fixedMediaType = capabilities.fixedMediaType
+                        fixedMediaType == null || fixedMediaType !in permitted
+                    }
+
+                    else -> false
+                }
+                typeRejected || (capabilities.hasDataColumn &&
+                        template.filterPath.orEmpty().any { containsPath(it, data) })
+            }
+            if (rejected) return true
         }
+        return false
     }
 
     /**
@@ -240,18 +257,6 @@ internal object QueryFilter {
             .distinct()
             .map { underCondition(it) }
             .toList()
-
-    /** 沙盒 / 全拒：只有 allowPaths 内的行能留下；没有 allowPaths 就一个都不留 */
-    private fun allowOnly(allowClauses: List<Condition>): SqlSelection =
-        if (allowClauses.isEmpty()) {
-            SqlSelection(DENY_ALL, emptyList(), filtersMediaTypes = false)
-        } else {
-            SqlSelection(
-                clause = allowClauses.joinToString(" OR ") { it.clause },
-                arguments = allowClauses.flatMap { it.arguments },
-                filtersMediaTypes = false,
-            )
-        }
 
     /** 行位于 [path] 之下（含自身，目录边界匹配，忽略 ASCII 大小写） */
     private fun underCondition(path: String): Condition =
@@ -354,6 +359,64 @@ internal object QueryFilter {
         -> TableCapabilities.fixed(MEDIA_TYPE_IMAGE)
 
         else -> null
+    }
+
+    /**
+     * 一个作用域编译出来的三部分：放行条件（OR）、不拒绝条件（AND）、是否整层拒绝。
+     *
+     * [rejectsAll] 来自沙盒或「固定媒体类型的表 + 模板不允许该类型」：这一层只剩 [allows] 能留下。
+     */
+    private class ScopeFilter(
+        val allows: List<Condition>,
+        val keep: List<Condition>,
+        val rejectsAll: Boolean,
+    )
+
+    /** 按作用域优先级分组编译：应用专属模板在前，全局模板在后 */
+    private fun scopeFilters(
+        templates: List<Template>, capabilities: TableCapabilities
+    ): List<ScopeFilter> {
+        val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        return templates.scopedGroups().map { group ->
+            compileScope(group, capabilities, globalSandboxOverridden)
+        }
+    }
+
+    private fun compileScope(
+        templates: List<Template>,
+        capabilities: TableCapabilities,
+        globalSandboxOverridden: Boolean,
+    ): ScopeFilter {
+        val allows = if (capabilities.hasDataColumn) allowConditions(templates) else emptyList()
+        val globalScope = templates.any { it.applyToApp?.contains("*") == true }
+        var rejectsAll = templates.any { it.enableSandbox } &&
+                !(globalScope && globalSandboxOverridden)
+        val keep = mutableListOf<Condition>()
+        for (template in templates) {
+            val permitted = permittedTypes(template)
+            if (permitted != null) {
+                when (capabilities.mediaTypeStrategy) {
+                    MediaTypeStrategy.COLUMN -> keep += Condition(
+                        clause = "(${FileColumns.MEDIA_TYPE} IN (${placeholders(permitted.size)}))",
+                        arguments = permitted.map { it.toString() },
+                    )
+
+                    MediaTypeStrategy.FIXED -> {
+                        val fixedMediaType = capabilities.fixedMediaType
+                        if (fixedMediaType == null || fixedMediaType !in permitted) rejectsAll = true
+                    }
+
+                    MediaTypeStrategy.UNSUPPORTED -> Unit
+                }
+            }
+            if (capabilities.hasDataColumn) {
+                template.filterPath.orEmpty()
+                    .map { resolveRulePath(it) }
+                    .distinct()
+                    .forEach { keep += notUnderCondition(it) }
+            }
+        }
+        return ScopeFilter(allows, keep, rejectsAll)
     }
 
     private data class Condition(val clause: String, val arguments: List<String> = emptyList())

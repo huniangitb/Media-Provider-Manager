@@ -392,6 +392,76 @@ class QueryFilterTest {
         )
     }
 
+    // ------------------------------------------------ 规则裁决：作用域优先
+
+    @Test
+    fun appSpecificFilterPathOutranksGlobalAllowPaths() {
+        val appRule = template(filterPath = listOf("/storage/emulated/0/Pictures"))
+        val globalRule = template(
+            allowPaths = listOf("/storage/emulated/0/Pictures"),
+            applyToApp = listOf("*"),
+        )
+        val filter = QueryFilter.build(listOf(appRule, globalRule), MediaTables.FILES)!!
+
+        // 只剩应用层的 filterPath：不能出现全局 allowPaths 的放行条件
+        assertFalse(filter.clause.contains("LOWER(_data) = LOWER(?)"))
+        assertTrue(filter.clause.contains("LOWER(_data) NOT LIKE LOWER(?)"))
+        assertEquals(
+            listOf("/storage/emulated/0/Pictures", "/storage/emulated/0/Pictures/%"),
+            filter.arguments,
+        )
+        // 样本判定必须与 SQL 同源
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(appRule, globalRule), MediaTables.FILES,
+                "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(appRule, globalRule), MediaTables.FILES,
+                "/storage/emulated/0/DCIM/a.jpg", "image/jpeg", 1,
+            ),
+        )
+    }
+
+    @Test
+    fun appSpecificAllowPathsOutrankGlobalFilterPath() {
+        val appRule = template(allowPaths = listOf("/storage/emulated/0/Pictures"))
+        val globalRule = template(
+            filterPath = listOf("/storage/emulated/0/Pictures", "/storage/emulated/0/Movies"),
+            applyToApp = listOf("*"),
+        )
+        val filter = QueryFilter.build(listOf(appRule, globalRule), MediaTables.FILES)!!
+
+        // 应用层的放行条件在前，全局层的「不拒绝」条件同时成立
+        assertTrue(filter.clause.startsWith("((_data IS NOT NULL"))
+        assertTrue(filter.clause.contains(") OR ("))
+        assertEquals(
+            listOf(
+                "/storage/emulated/0/Pictures",
+                "/storage/emulated/0/Pictures/%",
+                "/storage/emulated/0/Pictures",
+                "/storage/emulated/0/Pictures/%",
+                "/storage/emulated/0/Movies",
+                "/storage/emulated/0/Movies/%",
+            ),
+            filter.arguments,
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                listOf(appRule, globalRule), MediaTables.FILES,
+                "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                listOf(appRule, globalRule), MediaTables.FILES,
+                "/storage/emulated/0/Movies/a.mp4", "video/mp4", 3,
+            ),
+        )
+    }
+
     private fun template(
         permittedMediaTypes: List<Int>? = null,
         filterPath: List<String>? = null,

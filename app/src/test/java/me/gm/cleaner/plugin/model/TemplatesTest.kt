@@ -517,17 +517,67 @@ class TemplatesTest {
         assertTrue(templates.getFilteredTemplates("query", "com.app.a").isEmpty())
     }
 
+    // ------------------------------------------------ 规则裁决：作用域优先
+
+    @Test
+    fun appSpecificHideOutranksGlobalAllowPaths() {
+        // 应用段声明 HIDE，全局段只写了 ALLOW：高作用域先发言，全局的放行不得豁免它
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), allowPaths = listOf("/Pictures")),
+                remoteTemplate("com.app.a", listOf("com.app.a"), filterPath = listOf("/Pictures")),
+            ),
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertEquals(listOf("com.app.a", "GLOBAL"), applicable.map { it.templateName })
+        assertEquals(
+            listOf(true, false),
+            templates.applyTemplates(
+                applicable,
+                listOf("$root/Pictures/a.jpg", "$root/DCIM/a.jpg"),
+                listOf("image/jpeg", "image/jpeg"),
+            ),
+        )
+    }
+
+    @Test
+    fun appSpecificAllowPathsOutrankGlobalFilterPath() {
+        // 反向：应用段放行、全局段拦截 → 应用可以豁免全局的 HIDE，全局其它路径仍然生效
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    "GLOBAL", listOf("*"), filterPath = listOf("/Pictures", "/Movies"),
+                ),
+                remoteTemplate("com.app.a", listOf("com.app.a"), allowPaths = listOf("/Pictures")),
+            ),
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertEquals(
+            listOf(false, false, true),
+            templates.applyTemplates(
+                applicable,
+                listOf("$root/Pictures/a.jpg", "$root/DCIM/a.jpg", "$root/Movies/a.mp4"),
+                listOf("image/jpeg", "image/jpeg", "video/mp4"),
+            ),
+        )
+    }
+
     private fun remoteTemplate(
         name: String,
         apps: List<String>,
         sandbox: Boolean = false,
         injectEnable: Boolean? = null,
+        filterPath: List<String>? = null,
+        allowPaths: List<String>? = null,
     ) = Template(
         templateName = name,
         hookOperation = listOf("query", "insert"),
         applyToApp = apps,
         permittedMediaTypes = null,
-        filterPath = null,
+        filterPath = filterPath,
+        allowPaths = allowPaths,
         enableSandbox = sandbox,
         injectEnable = injectEnable,
         globalInject = false,

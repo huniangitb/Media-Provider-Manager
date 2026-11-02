@@ -298,26 +298,42 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
 
     fun applyTemplates(
         templates: List<Template>, dataList: List<String>, mimeTypeList: List<String>
-    ): List<Boolean> =
-        dataList.zip(mimeTypeList).map { (data, mimeType) ->
-            // 全局放行检查：任一模板的 allowPaths 匹配 → 此路径不受任何限制
-            if (templates.any { t ->
-                    t.allowPaths?.any { FileUtils.contains(resolveRulePath(it), data) } == true
-                }) return@map false
-            // 拒绝检查：任一模板拒绝则拦截
-            // 但若应用模板显式关闭了沙盒，全局模板的沙盒不应对此包生效，由应用模板按自身规则决定
-            val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
-            templates.any { template ->
-                // 沙盒开启 → 拒绝所有媒体类型（全局模板的沙盒被应用模板显式关闭时跳过）
-                if (template.enableSandbox && !(globalSandboxOverridden && template.applyToApp?.contains("*") == true)) {
-                    return@any true
-                }
-                // 有限拒绝：permittedMediaTypes 设置且当前类型不在其中
-                (template.permittedMediaTypes != null && template.permittedMediaTypes.isNotEmpty() &&
-                        MimeUtils.resolveMediaType(mimeType) !in template.permittedMediaTypes) ||
-                        template.filterPath?.any { FileUtils.contains(resolveRulePath(it), data) } == true
-            }
+    ): List<Boolean> {
+        if (templates.isEmpty()) return dataList.map { false }
+        val scopes = templates.scopedGroups()
+        val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
+        return dataList.zip(mimeTypeList).map { (data, mimeType) ->
+            val mediaType = MimeUtils.resolveMediaType(mimeType)
+            // 作用域优先：由高到低，第一个对这条数据表态的作用域决定结果
+            scopes.firstNotNullOfOrNull { scope ->
+                scope.decide(data, mediaType, globalSandboxOverridden)
+            } ?: false
         }
+    }
+
+    /**
+     * 单个作用域对一条数据的裁决；返回 null 表示这一层没有任何规则涉及它，交给更低作用域。
+     *
+     * 作用域内同样是「放行优先」：同层命中 allowPaths 后，本层其它拒绝规则不再生效。
+     */
+    private fun List<Template>.decide(
+        data: String, mediaType: Int, globalSandboxOverridden: Boolean
+    ): Boolean? {
+        if (any { template ->
+                template.allowPaths?.any { FileUtils.contains(resolveRulePath(it), data) } == true
+            }) {
+            return false
+        }
+        // 沙盒开启 → 拒绝所有媒体类型；全局层的沙盒被应用层显式关闭时跳过
+        val globalScope = any { it.applyToApp?.contains("*") == true }
+        if (any { it.enableSandbox } && !(globalScope && globalSandboxOverridden)) return true
+        val rejected = any { template ->
+            (template.permittedMediaTypes != null && template.permittedMediaTypes.isNotEmpty() &&
+                    mediaType !in template.permittedMediaTypes) ||
+                    template.filterPath?.any { FileUtils.contains(resolveRulePath(it), data) } == true
+        }
+        return if (rejected) true else null
+    }
 
     /**
      * 过滤无效的重定向规则，避免一条坏规则破坏所有应用的路径：
@@ -512,4 +528,15 @@ internal fun sandboxEffective(templates: List<Template>): Boolean {
     return templates.any { template ->
         template.enableSandbox && !(overridden && template.applyToApp?.contains("*") == true)
     }
+}
+
+/**
+ * 按作用域优先级分组：应用专属模板（applyToApp 不含通配 "*"）在前，传统 / 被动全局模板在后。
+ *
+ * 规则裁决按作用域从高到低进行，同一层内「任一模板发言」即视为这一层发了话：
+ * 高作用域的 ALLOW 不豁免低作用域声明的拒绝，低作用域的 ALLOW 也不豁免高作用域声明的拒绝。
+ */
+internal fun List<Template>.scopedGroups(): List<List<Template>> {
+    val (appSpecific, global) = partition { it.applyToApp?.contains("*") != true }
+    return listOf(appSpecific, global).filter { it.isNotEmpty() }
 }
