@@ -110,19 +110,23 @@ fun AppDetailScreen(
     onEditTemplate: (Template) -> Unit,
     binderViewModel: BinderViewModel,
 ) {
-    // injector 应用段写 OFF（inject_enable=false）时该应用不注入，模板规则不生效
+    // injector 应用段写 OFF（inject_enable=false）时该应用不再被任何规则影响：全局模板也不套过来
     val activeTemplates = templates.filter { it.injectEnable != false }
     val injectionDisabled = templates.any { template ->
         template.injectEnable == false && packageName in (template.applyToApp ?: emptyList())
     }
     val hasExplicitTemplate = activeTemplates.any { t ->
-        t.applyToApp?.let { packageName in it } == true
+        t.applyToApp?.contains(packageName) == true
     }
-    val appTemplates = activeTemplates.filter { template ->
-        val apps = template.applyToApp ?: emptyList()
-        packageName in apps ||
-                ("*" in apps && template.globalInject) ||
-                ("*" in apps && !template.globalInject && hasExplicitTemplate)
+    val appTemplates = if (injectionDisabled) {
+        emptyList()
+    } else {
+        activeTemplates.filter { template ->
+            val apps = template.applyToApp ?: emptyList()
+            packageName in apps ||
+                    ("*" in apps && template.globalInject) ||
+                    ("*" in apps && !template.globalInject && hasExplicitTemplate)
+        }
     }
     // 沙盒生效状态与过滤判定同源：应用模板显式开启，或应用段没写 SANDBOX 时继承 [GLOBAL]
     val sandboxEnabled = sandboxEffective(appTemplates)

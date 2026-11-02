@@ -517,6 +517,54 @@ class TemplatesTest {
         assertTrue(templates.getFilteredTemplates("query", "com.app.a").isEmpty())
     }
 
+    @Test
+    fun injectionOffAppSegmentAlsoStopsGlobalInjectableTemplates() {
+        // 应用段写 OFF 时，连 global_inject=true 的传统全局模板也不得套到该应用上；
+        // 别的应用照旧吃全局规则（对照组）
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    "GLOBAL", listOf("*"), sandbox = true, allowPaths = listOf("/Pictures"),
+                    globalInject = true,
+                ),
+                remoteTemplate("com.app.a", listOf("com.app.a"), injectEnable = false),
+            ),
+        )
+        assertTrue(templates.getApplicableTemplates("com.app.a").isEmpty())
+        assertTrue(templates.getFilteredTemplates("query", "com.app.a").isEmpty())
+
+        assertEquals(
+            listOf("GLOBAL"),
+            templates.getApplicableTemplates("com.app.b").map { it.templateName },
+        )
+        // 全局模板的沙盒 + 放行对 com.app.b 仍然生效：/Pictures 之外照旧被拦
+        assertEquals(
+            listOf(true, false),
+            templates.applyTemplates(
+                templates.getApplicableTemplates("com.app.b"),
+                listOf("$root/DCIM/a.jpg", "$root/Pictures/a.jpg"),
+                listOf("image/jpeg", "image/jpeg"),
+            ),
+        )
+    }
+
+    @Test
+    fun injectionOffAppSegmentAlsoWinsOverPassthroughGrouping() {
+        // OFF 段自己没有任何规则时也不该反过来把全局模板「带出来」：该应用整体不吃规则
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), filterPath = listOf("/Pictures")),
+                remoteTemplate("com.app.a", listOf("com.app.a"), injectEnable = false),
+            ),
+        )
+        assertTrue(templates.getApplicableTemplates("com.app.a").isEmpty())
+        assertTrue(templates.getFilteredTemplates("insert", "com.app.a").isEmpty())
+        // 同样配置下 com.app.b 走被动全局（global_inject=false + 没有显式模板）→ 不受影响
+        assertTrue(templates.getApplicableTemplates("com.app.b").isEmpty())
+    }
+
     // ------------------------------------------------ 规则裁决：作用域优先
 
     @Test
@@ -597,6 +645,7 @@ class TemplatesTest {
         filterPath: List<String>? = null,
         allowPaths: List<String>? = null,
         redirectRules: List<Template.RedirectRule>? = null,
+        globalInject: Boolean = false,
     ) = Template(
         templateName = name,
         hookOperation = listOf("query", "insert"),
@@ -607,7 +656,7 @@ class TemplatesTest {
         redirectRules = redirectRules,
         enableSandbox = sandbox,
         injectEnable = injectEnable,
-        globalInject = false,
+        globalInject = globalInject,
     )
 
     // ---------------------------------------------------------- 文档校验

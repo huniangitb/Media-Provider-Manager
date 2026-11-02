@@ -95,12 +95,25 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
         }
     }
 
-    /**
-     * 参与规则判定的模板：injector 应用段写了 OFF（inject_enable=false）时该应用的规则不生效，
-     * 既不参与过滤，也不再算作「该应用有显式模板」（因此不会带出被动全局模板）。
-     */
+    /** 参与规则判定的模板：injector 应用段写了 OFF（inject_enable=false）时该模板的规则不生效 */
     private val activeValues: List<Template> by lazy {
         mergedValues.filter { it.injectEnable != false }
+    }
+
+    /**
+     * injector 应用段写了 OFF（inject_enable=false）的包名。
+     *
+     * 「应用段 OFF」的含义是这个应用不再被任何规则影响，而不是这一条模板不存在：只把模板从列表里
+     * 去掉的话，全局模板仍会照常套到该应用上。因此两件事分开做——模板自己退出别人的判定
+     * （[activeValues]），该包名拿到的模板列表整体清空（见 [getFilteredTemplates] /
+     * [getApplicableTemplates]）。
+     */
+    private val injectionDisabledPackages: Set<String> by lazy {
+        mergedValues.asSequence()
+            .filter { it.injectEnable == false }
+            .flatMap { (it.applyToApp ?: emptyList()).asSequence() }
+            .filter { it.isNotEmpty() && it != "*" }
+            .toSet()
     }
 
     // 按 (操作, 包名) 缓存的过滤结果。
@@ -176,19 +189,22 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
         return getFilteredTemplates(operation, packageName)
     }
 
-    fun getFilteredTemplates(operation: String, packageName: String): List<Template> =
-        cached("$operation:$packageName") {
-            // 先过滤：匹配操作类型 + 剔除无规则的空模板
-            val filtered = activeValues.filter { template ->
-                template.hookOperation.contains(operation) && !isRuleless(template)
+    fun getFilteredTemplates(operation: String, packageName: String): List<Template> {
+        val pkg = packageName
+        return cached("$operation:$pkg") {
+            if (pkg in injectionDisabledPackages) {
+                // 该应用的注入已被应用段关闭：不吃任何规则，全局模板也不套过来
+                emptyList()
+            } else {
+                // 先过滤：匹配操作类型 + 剔除无规则的空模板
+                val filtered = activeValues.filter { template ->
+                    template.hookOperation.contains(operation) && !isRuleless(template)
+                }
+                // 优先级：应用专属 → 传统全局 → 被动全局（与模板创建/合并顺序无关）
+                orderByScope(filtered, pkg, hasExplicitTemplate(pkg))
             }
-            // 检查此包是否有显式模板匹配：只看「哪些应用被 injector 点名」，不看该模板有没有规则
-            // ——应用段只写 ON 时模板没有规则，但仍代表该应用被注入，被动全局要带出来
-            val hasExplicit = packageName.isNotEmpty() &&
-                    activeValues.any { it.applyToApp?.contains(packageName) == true }
-            // 优先级：应用专属 → 传统全局 → 被动全局（与模板创建/合并顺序无关）
-            orderByScope(filtered, packageName, hasExplicit)
         }
+    }
 
     /**
      * 该应用当前生效的全部模板（不区分 hook_operation），供重定向 / 只读路径使用。
@@ -196,11 +212,26 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
      * 顺序固定为「应用专属/传统全局 → 被动全局」，因此同一应用的规则优先级由模板
      * 类型决定，而不是由模板在列表中的先后顺序决定（修复"先来后到"劫持问题）。
      */
-    fun getApplicableTemplates(packageName: String): List<Template> =
-        cached("$APPLICABLE_CACHE_PREFIX$packageName") {
-            val hasExplicit = packageName.isNotEmpty() &&
-                    activeValues.any { it.applyToApp?.contains(packageName) == true }
-            orderByScope(activeValues, packageName, hasExplicit)
+    fun getApplicableTemplates(packageName: String): List<Template> {
+        val pkg = packageName
+        return cached("$APPLICABLE_CACHE_PREFIX$pkg") {
+            if (pkg in injectionDisabledPackages) {
+                emptyList()
+            } else {
+                orderByScope(activeValues, pkg, hasExplicitTemplate(pkg))
+            }
+        }
+    }
+
+    /**
+     * 该包名是否被某个应用段点过名：只看「有没有点名」，不看模板里有没有规则。
+     *
+     * 应用段只写 ON 时模板没有规则，但它仍代表该应用被 injector 注入，被动全局要因此带出来；
+     * 写了 OFF 的应用段已在 [activeValues] 里被剔除，不会算进来。
+     */
+    private fun hasExplicitTemplate(packageName: String): Boolean =
+        packageName.isNotEmpty() && activeValues.any { template ->
+            template.applyToApp?.contains(packageName) == true
         }
 
     /**
