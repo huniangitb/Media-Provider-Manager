@@ -10,7 +10,8 @@
  * Transformations:
  *   - Extract templates array from outer object (bracket counting)
  *   - "hide_paths" → "filter_path" (different lengths handled safely)
- *   - Strip injector-only fields (global_inject, fuse_direct, monitor, inject_enable)
+ *   - Strip injector-only fields (fuse_direct, monitor); "inject_enable" is kept
+ *     because the consumer needs it to tell "section not declared" from "section OFF"
  *
  * Based on log_ctl.c: config_broadcast_connect + send_cmd + recv + handle_get_config
  */
@@ -119,8 +120,8 @@ static char* extract_templates_array(const char *json) {
  * depth and string-state. At depth 2 (inside a template object), when a
  * field key is entering (after '{' or ','), the entire key is looked
  * ahead and compared:
- *   - injector-only fields (global_inject, fuse_direct, monitor,
- *     inject_enable) → skip key + ':' + value + trailing comma
+ *   - injector-only fields (fuse_direct, monitor) → skip key + ':' +
+ *     value + trailing comma
  *   - "hide_paths" → rename to "filter_path" (12→13 bytes, safe realloc)
  *   - everything else → copied verbatim
  *
@@ -147,9 +148,11 @@ static char* transform_templates(const char *src) {
     } \
 } while (0)
 
-    /* Unquoted field names to strip (injector-internal) */
+    /* Unquoted field names to strip (injector-internal).
+     * inject_enable 不在其中：应用段 OFF 时该应用的规则必须整条失效，
+     * 剥离后消费端只能把一段模板当成"照常生效"。 */
     static const char *injector_fields[] = {
-        "fuse_direct", "monitor", "inject_enable", NULL
+        "fuse_direct", "monitor", NULL
     };
 
     int depth = 0;      /* {} nesting */
