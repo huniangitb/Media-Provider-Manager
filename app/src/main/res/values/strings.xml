@@ -83,13 +83,13 @@
     <string name="usage_record_title" translatable="false">@string/usage_record</string>
     <string name="usage_record_summary">Keeps at most 7 days and 5,000 groups. Queries are grouped within one minute and keep one bounded detail sample (up to 8 KiB). Turning this off discards pending records; filtering and background cleanup continue.</string>
     <string name="query_rate_limit_title">Query rate breaker</string>
-    <string name="query_rate_limit_summary">An app that queries media far faster than normal skips filtering and recording, then resumes automatically after a cooldown. Stops one broken app from overheating the device through this module.</string>
+    <string name="query_rate_limit_summary">An app that queries media far faster than normal keeps its filtering but skips recording, then resumes automatically after a cooldown. Stops one broken app from overheating the device through this module.</string>
     <string name="query_rate_limit_value_title">Query limit per minute</string>
     <string name="query_rate_limit_value_summary">Apps that stay below this rate are unaffected. Turning the breaker off removes the limit entirely.</string>
     <string name="query_rate_limit_value">%1$d / min</string>
     <string name="query_rate_limit_dialog_title">Queries allowed per minute</string>
     <string name="query_rate_limit_dialog_label">Limit</string>
-    <string name="query_rate_limit_dialog_hint">Allowed range 30–60000. An app that crosses this rate is passed through unfiltered for 30 seconds.</string>
+    <string name="query_rate_limit_dialog_hint">Allowed range 30–60000. An app that crosses this rate keeps filtering but skips recording for 30 seconds.</string>
     <string name="scoped_header">SCOPED</string>
     <string name="template_management_key" translatable="false">template_management</string>
     <string name="template_management_title">Template management</string>

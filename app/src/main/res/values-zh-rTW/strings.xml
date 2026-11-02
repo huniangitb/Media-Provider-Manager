@@ -70,13 +70,13 @@
     <string name="reject_nonstandard_dir_summary">在 AOSP 中系統應用不會建立非標準資料夾，但是一些裝置生產商修改了這一行為。</string>
     <string name="usage_record_summary">最多保留 7 天、5000 組。查詢在一分鐘內歸併計數，僅保留一次明細採樣（最多 8 KiB）。關閉會捨棄待儲存記錄，過濾和背景清理仍繼續。</string>
     <string name="query_rate_limit_title">查詢頻率熔斷</string>
-    <string name="query_rate_limit_summary">對查詢媒體的頻率遠高於正常的應用程式略過過濾與記錄，冷卻後自動恢復。避免單一異常應用程式透過本模組拖垮裝置。</string>
+    <string name="query_rate_limit_summary">對查詢媒體的頻率遠高於正常的應用程式仍依規則過濾，但略過記錄，冷卻後自動恢復。避免單一異常應用程式透過本模組拖垮裝置。</string>
     <string name="query_rate_limit_value_title">每分鐘查詢上限</string>
     <string name="query_rate_limit_value_summary">低於該頻率的應用程式不受影響。關閉熔斷即完全取消限制。</string>
     <string name="query_rate_limit_value">%1$d 次/分</string>
     <string name="query_rate_limit_dialog_title">每分鐘允許的查詢次數</string>
     <string name="query_rate_limit_dialog_label">上限</string>
-    <string name="query_rate_limit_dialog_hint">允許範圍 30–60000。應用程式超過該頻率後會被略過過濾 30 秒。</string>
+    <string name="query_rate_limit_dialog_hint">允許範圍 30–60000。應用程式超過該頻率後仍然過濾，但略過記錄 30 秒。</string>
     <string name="scoped_header">作用域</string>
     <string name="template_management_title">模板管理</string>
     <string name="template_management_local_title">本地模板管理</string>

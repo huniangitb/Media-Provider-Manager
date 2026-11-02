@@ -75,18 +75,18 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
             return handleClientQuery(service, projection, queryArgs)
         }
 
-        // 按包查询熔断：某应用查询频率异常时直接放行原始查询，本模块不再为它付出任何代价。
-        // （2026-10-25 事故：单个应用 380 次/秒，把 hook 成本放大到 MediaProvider 188% CPU。）
+        // 按包查询熔断：某应用查询频率异常时降级成「只下推过滤」的轻量路径——过滤条件合进
+        // 调用方的查询参数，交回 provider 自己执行，不再反射取 QueryBuilder、不采样、不改写
+        // 反向重定向、不做参数规范化与用量记录。（2026-10-25 事故：单个应用 380 次/秒，
+        // 把 hook 成本放大到 MediaProvider 188% CPU。）
+        // 过滤本身不降级：图片墙这类应用一秒几十次查询，若在熔断期放行原始查询，
+        // 规则要求隐藏的目录会整段可见——这正好是用户反馈「HIDE 拦不住」的形态。
         // 必须排在 matchUri / 模板快照 / Bundle 拷贝之前，被熔断的调用只碰自己的计数器。
-        // 隐私权衡（与上游一致）：被熔断期间该应用的过滤与记录都不生效，但 trip/recover 一定打日志。
-        when (service.queryCircuitBreaker.record(callingPkg)) {
-            QueryCircuitBreaker.TRIPPED -> {
-                logCircuitEvent(service, callingPkg, tripped = true)
-                return chain.proceed()
-            }
-
-            QueryCircuitBreaker.TRIPPED_NOW -> return chain.proceed()
-
+        val breakerVerdict = service.queryCircuitBreaker.record(callingPkg)
+        val lightweight = breakerVerdict == QueryCircuitBreaker.TRIPPED ||
+                breakerVerdict == QueryCircuitBreaker.TRIPPED_NOW
+        when (breakerVerdict) {
+            QueryCircuitBreaker.TRIPPED -> logCircuitEvent(service, callingPkg, tripped = true)
             QueryCircuitBreaker.RECOVERED -> logCircuitEvent(service, callingPkg, tripped = false)
         }
 
@@ -102,7 +102,7 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
         val scopedTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
         // 记录开关跟随记录写者：写者未就绪/不可写/被关掉时，查询不再为记录付出任何代价
-        val shouldRecord = service.recordingEnabled
+        val shouldRecord = service.recordingEnabled && !lightweight
         // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
         // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
         val redirectMappings = templates.reverseRedirectMappings(applicableTemplates)
@@ -117,8 +117,10 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         val honoredArgs = Consumer<String> { t ->
             honoredArgsSet.add(t)
         }
-        resolveQueryArgs(service, chain, query, honoredArgs)
-        recoverAbusiveQueryArgs(service, chain, uri, query, callingPkg)
+        if (!lightweight) {
+            resolveQueryArgs(service, chain, query, honoredArgs)
+            recoverAbusiveQueryArgs(service, chain, uri, query, callingPkg)
+        }
 
         /** FILTER PUSHDOWN */
         // 关键顺序：过滤条件必须在 getQueryBuilder / 分页之前合进 Bundle，
@@ -144,6 +146,18 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
             THUMBNAIL_TABLES.contains(table) -> projection + FileColumns.DATA
             else -> projection + arrayOf(FileColumns.DATA, FileColumns.MIME_TYPE)
         }
+
+        // 熔断期：规则已经在 query 里，直接交回 provider 执行。这一步不需要任何反射，
+        // 也不会为被限流的应用再跑采样查询。
+        if (lightweight) {
+            if (sqlFilter == null) return chain.proceed()
+            val degradedArgs = chain.getArgs().toMutableList()
+            if (degradedArgs.size < 3) return chain.proceed()
+            // 只换查询参数：没有行级过滤，就不必给调用方多塞 _data 列。
+            degradedArgs[2] = query
+            return chain.proceed(degradedArgs.toTypedArray())
+        }
+
         val thisObj = chain.thisObject ?: return chain.proceed().also { L.e("QueryHooker", "SKIP: thisObject is null") }
         val helper = try {
             val getDbForUri = findMethodUp(thisObj.javaClass, "getDatabaseForUri", Uri::class.java)
@@ -221,13 +235,13 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
                 "QueryHooker",
                 "Circuit breaker tripped for '$callingPackage' after " +
                     "${breaker.takeTripWindowCount(callingPackage)} queries in one minute; " +
-                    "passing its queries through unfiltered for ${breaker.cooldownMillis / 1000}s",
+                    "keeping filtering but skipping recording for ${breaker.cooldownMillis / 1000}s",
             )
         } else {
             L.e(
                 "QueryHooker",
                 "Circuit breaker recovered for '$callingPackage'; " +
-                    "${breaker.takeSuppressed(callingPackage)} queries bypassed filtering while tripped",
+                    "${breaker.takeSuppressed(callingPackage)} queries ran through the degraded path while tripped",
             )
         }
     }

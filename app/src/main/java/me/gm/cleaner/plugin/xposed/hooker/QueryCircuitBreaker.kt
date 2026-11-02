@@ -26,11 +26,13 @@ import java.util.concurrent.ConcurrentHashMap
  * path. The module cannot fix that app's bug, but it must not amplify it.
  *
  * This breaker counts calls per package inside a sliding one-minute window. Once a package crosses
- * the threshold it is tripped: its queries pass straight through to the unmodified provider for a
- * cooldown, and the entry/exit of that state is reported so the user can see it in the log.
+ * the threshold it is tripped for a cooldown, and the entry/exit of that state is reported so the
+ * user can see it in the log.
  *
- * Privacy tradeoff: filtering rules do not apply while a package is tripped. That is deliberate and
- * bounded — trip and recovery are always logged, and the threshold is configurable.
+ * What a trip suspends is only the expensive half of the hook path: query-argument normalization,
+ * abusive-argument recovery and usage recording. Filtering rules keep applying, because a client
+ * that queries in bulk is exactly the kind of client whose hidden directories would otherwise
+ * reappear in bulk — dropping the rules under load trades a CPU incident for a privacy one.
  *
  * The breaker is allocation-free on the hot path: [record] returns an `Int` verdict and touches a
  * small per-package ring of bucket counters.

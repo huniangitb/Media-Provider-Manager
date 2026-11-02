@@ -60,7 +60,7 @@ class ManagerService : IManagerService.Stub() {
     val ruleSp by lazy { TemplatesJsonFileSpImpl(File(context.filesDir, "rule")) }
 
     /**
-     * 按包查询熔断：某个应用查询频率异常时，本模块不再为它付出 hook 代价。
+     * 按包查询熔断：某个应用查询频率异常时，本模块只为它保留过滤下推，跳过记录等代价大的部分。
      * 阈值/冷却都来自 root 配置（见 [applyCircuitBreakerPreferences]）。
      */
     internal val queryCircuitBreaker = QueryCircuitBreaker()
