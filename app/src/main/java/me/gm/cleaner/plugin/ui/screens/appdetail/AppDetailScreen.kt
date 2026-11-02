@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.SuggestionChip
@@ -71,6 +72,7 @@ import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_QUERY
 import me.gm.cleaner.plugin.model.SpIdentifiers.TEMPLATE_PREFERENCES
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.Templates
+import me.gm.cleaner.plugin.model.sandboxEffective
 import me.gm.cleaner.plugin.ui.components.AppIcon
 import me.gm.cleaner.plugin.ui.components.EmptyStateCard
 import me.gm.cleaner.plugin.ui.components.SectionHeader
@@ -108,14 +110,34 @@ fun AppDetailScreen(
     onEditTemplate: (Template) -> Unit,
     binderViewModel: BinderViewModel,
 ) {
-    val hasExplicitTemplate = templates.any { t ->
+    // injector 应用段写 OFF（inject_enable=false）时该应用不注入，模板规则不生效
+    val activeTemplates = templates.filter { it.injectEnable != false }
+    val injectionDisabled = templates.any { template ->
+        template.injectEnable == false && packageName in (template.applyToApp ?: emptyList())
+    }
+    val hasExplicitTemplate = activeTemplates.any { t ->
         t.applyToApp?.let { packageName in it } == true
     }
-    val appTemplates = templates.filter { template ->
+    val appTemplates = activeTemplates.filter { template ->
         val apps = template.applyToApp ?: emptyList()
         packageName in apps ||
                 ("*" in apps && template.globalInject) ||
                 ("*" in apps && !template.globalInject && hasExplicitTemplate)
+    }
+    // 沙盒生效状态与过滤判定同源：应用模板显式开启，或应用段没写 SANDBOX 时继承 [GLOBAL]
+    val sandboxEnabled = sandboxEffective(appTemplates)
+    val sandboxExplicit = appTemplates.any { template ->
+        template.enableSandbox && packageName in (template.applyToApp ?: emptyList())
+    }
+    val sandboxStatusText = when {
+        !sandboxEnabled -> null
+        sandboxExplicit -> stringResource(R.string.app_sandbox_state_explicit)
+        else -> stringResource(R.string.app_sandbox_state_inherited)
+    }
+    val injectionNotice = if (injectionDisabled) {
+        stringResource(R.string.app_injection_disabled_notice)
+    } else {
+        null
     }
     val availableTemplates = templates.filter { template ->
         val apps = template.applyToApp ?: emptyList()
@@ -174,6 +196,14 @@ fun AppDetailScreen(
                     title = stringResource(R.string.applied_templates_count, appTemplates.size),
                     supporting = packageName,
                 )
+            }
+            if (injectionNotice != null || sandboxStatusText != null) {
+                item {
+                    AppRuleStatusCard(
+                        injectionNotice = injectionNotice,
+                        sandboxStatus = sandboxStatusText,
+                    )
+                }
             }
             if (appTemplates.isEmpty()) {
                 item {
@@ -375,6 +405,46 @@ private fun AppOverviewCard(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(top = 2.dp),
                 )
+            }
+        }
+    }
+}
+
+/** 应用当前的规则生效状态：注入开关（injector 侧的 OFF）与沙盒结果（含继承 [GLOBAL]） */
+@Composable
+private fun AppRuleStatusCard(injectionNotice: String?, sandboxStatus: String?) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = androidx.compose.material3.CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            injectionNotice?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            sandboxStatus?.let {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.tertiary,
+                    )
+                    Spacer(Modifier.size(6.dp))
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
             }
         }
     }

@@ -454,6 +454,85 @@ class TemplatesTest {
         assertFalse(templates.isReadOnlyPath("$root/DCIM/a.txt", "com.app.z"))
     }
 
+    // ------------------------------------------------ 远程配置：沙盒继承与注入开关
+
+    @Test
+    fun remoteAppTemplateWithoutSandboxInheritsGlobalSandbox() {
+        // injector 广播的应用模板 enable_sandbox 是原始开关：应用段没写 SANDBOX 时同样是 false，
+        // 不能当显式关闭处理，[GLOBAL] 的沙盒要继承下来（展示与过滤共用这份判定）
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), sandbox = true),
+                remoteTemplate("com.app.a", listOf("com.app.a")),
+            ),
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertEquals(listOf("com.app.a", "GLOBAL"), applicable.map { it.templateName })
+        // 只写 ON 的应用段模板没有规则，但它是「该应用被注入」的证据，被动全局因此生效
+        assertEquals(
+            listOf("GLOBAL"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        assertTrue(sandboxEffective(applicable))
+        assertEquals(
+            listOf(true),
+            templates.applyTemplates(applicable, listOf("$root/DCIM/a.jpg"), listOf("image/jpeg")),
+        )
+    }
+
+    @Test
+    fun localTemplateSandboxOffStillOverridesGlobalSandbox() {
+        // 本地模板是我方配置，enable_sandbox=false 就是显式关闭，仍是否决全局沙盒的凭证
+        val templates = load(
+            """
+            [
+              {"template_name": "GLOBAL", "hook_operation": ["query"],
+               "apply_to_app": ["*"], "global_inject": false, "enable_sandbox": true},
+              {"template_name": "com.app.a", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.a"], "permitted_media_types": [1]}
+            ]
+            """
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertFalse(sandboxEffective(applicable))
+        assertEquals(
+            listOf(false),
+            templates.applyTemplates(applicable, listOf("$root/DCIM/a.jpg"), listOf("image/jpeg")),
+        )
+    }
+
+    @Test
+    fun injectionDisabledAppTemplateStopsApplyingItsRules() {
+        // 应用段写 OFF（inject_enable=false）：该应用不注入，规则不生效，也不再算显式模板，
+        // 因此被动全局模板同样带不出来
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), sandbox = true),
+                remoteTemplate("com.app.a", listOf("com.app.a"), injectEnable = false),
+            ),
+        )
+        assertTrue(templates.getApplicableTemplates("com.app.a").isEmpty())
+        assertTrue(templates.getFilteredTemplates("query", "com.app.a").isEmpty())
+    }
+
+    private fun remoteTemplate(
+        name: String,
+        apps: List<String>,
+        sandbox: Boolean = false,
+        injectEnable: Boolean? = null,
+    ) = Template(
+        templateName = name,
+        hookOperation = listOf("query", "insert"),
+        applyToApp = apps,
+        permittedMediaTypes = null,
+        filterPath = null,
+        enableSandbox = sandbox,
+        injectEnable = injectEnable,
+        globalInject = false,
+    )
+
     // ---------------------------------------------------------- 文档校验
 
     @Test

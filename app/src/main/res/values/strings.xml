@@ -176,6 +176,9 @@
     <string name="applied_templates_count">Applied Templates (%d)</string>
     <string name="template_count">%d template(s)</string>
     <string name="template_rule_count">%d rule(s)</string>
+    <string name="app_sandbox_state_explicit">Sandbox: Enabled by app template</string>
+    <string name="app_sandbox_state_inherited">Sandbox: Inherited from GLOBAL</string>
+    <string name="app_injection_disabled_notice">Injector turned this app OFF, so its rules do not apply.</string>
     <string name="empty_search_hint">Try another keyword or refresh the list.</string>
     <string name="delete_template_title">Delete template</string>
     <string name="delete_template_message">Delete template "%1$s"?</string>
@@ -209,6 +212,8 @@
     <string name="remote_template_redirects">Redirects: %d rule(s)</string>
     <string name="remote_template_source">Source: %s</string>
     <string name="remote_template_sandbox">Sandbox: Enabled</string>
+    <string name="remote_template_sandbox_inherited">Sandbox: Inherited from GLOBAL</string>
+    <string name="remote_template_not_injected">Not injected</string>
     <string name="remote_template_injected_only">Injected apps only</string>
     <string name="remote_template_all_apps">All applications</string>
     <string name="remote_template_redirect_item">%1$s → %2$s</string>

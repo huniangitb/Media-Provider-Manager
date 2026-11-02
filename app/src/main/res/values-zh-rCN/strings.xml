@@ -141,6 +141,9 @@
     <string name="applied_templates_count">已应用模板（%d）</string>
     <string name="template_count">%d 个模板</string>
     <string name="template_rule_count">%d 条规则</string>
+    <string name="app_sandbox_state_explicit">沙盒：应用模板开启</string>
+    <string name="app_sandbox_state_inherited">沙盒：继承全局</string>
+    <string name="app_injection_disabled_notice">injector 已将该应用设为 OFF，模板规则不生效。</string>
     <string name="empty_search_hint">请尝试其他关键字，或刷新列表。</string>
     <string name="delete_template_title">删除模板</string>
     <string name="delete_template_message">确定删除模板“%1$s”吗？</string>
@@ -174,6 +177,8 @@
     <string name="remote_template_redirects">重定向：%d 条规则</string>
     <string name="remote_template_source">来源：%s</string>
     <string name="remote_template_sandbox">沙盒：已启用</string>
+    <string name="remote_template_sandbox_inherited">沙盒：继承全局</string>
+    <string name="remote_template_not_injected">未注入</string>
     <string name="save_template_failed">保存失败，模块可能未激活</string>
     <string name="template_saved">模板已保存</string>
     <string name="template_save_button">保存</string>

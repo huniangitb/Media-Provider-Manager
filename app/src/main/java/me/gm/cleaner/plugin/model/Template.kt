@@ -32,8 +32,10 @@ data class Template(
     @field:SerializedName("apply_to_app") val applyToApp: List<String>?,
     @field:SerializedName("permitted_media_types") val permittedMediaTypes: List<Int>?,
     @field:SerializedName("filter_path") val filterPath: List<String>?,
-    // 沙盒占位符：字段存在但无实际功能
+    // 沙盒开关：启用后拒绝该应用的全部媒体查询，仅 allowPaths 例外
     @field:SerializedName("enable_sandbox") val enableSandbox: Boolean = false,
+    // injector 应用段的注入使能：false 表示该段写了 OFF，其规则在 injector 侧不生效
+    @field:SerializedName("inject_enable") val injectEnable: Boolean? = null,
     // 只读路径列表，匹配的文件/目录不可写入（远程配置专用）
     @field:SerializedName("read_only_path") val readOnlyPaths: List<String>? = null,
     // 放行路径列表，此路径下的文件不受 permittedMediaTypes 限制
@@ -50,6 +52,9 @@ data class Template(
 ) {
     companion object {
         val GSON: Gson = GsonBuilder().disableHtmlEscaping().create()
+
+        /** 远程模板的来源标记（见 [Template.source]） */
+        const val SOURCE_REMOTE = "remote"
 
         /** 供 UI 层使用：将相对路径/通配符路径解析为绝对路径 */
         private val storagePathRegex = Regex("^/storage/emulated/\\d+(/|$)")
@@ -84,10 +89,18 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
             val localNames = _values.map { it.templateName }.toSet()
             for (rt in remoteValues) {
                 if (rt.templateName !in localNames) {
-                    add(rt.copy(source = "remote"))
+                    add(rt.copy(source = Template.SOURCE_REMOTE))
                 }
             }
         }
+    }
+
+    /**
+     * 参与规则判定的模板：injector 应用段写了 OFF（inject_enable=false）时该应用的规则不生效，
+     * 既不参与过滤，也不再算作「该应用有显式模板」（因此不会带出被动全局模板）。
+     */
+    private val activeValues: List<Template> by lazy {
+        mergedValues.filter { it.injectEnable != false }
     }
 
     // 按 (操作, 包名) 缓存的过滤结果。
@@ -166,13 +179,13 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     fun getFilteredTemplates(operation: String, packageName: String): List<Template> =
         cached("$operation:$packageName") {
             // 先过滤：匹配操作类型 + 剔除无规则的空模板
-            val filtered = mergedValues.filter { template ->
+            val filtered = activeValues.filter { template ->
                 template.hookOperation.contains(operation) && !isRuleless(template)
             }
-            // 检查此包是否有显式模板匹配
-            val hasExplicit = filtered.any { t ->
-                packageName.isNotEmpty() && t.applyToApp?.contains(packageName) == true
-            }
+            // 检查此包是否有显式模板匹配：只看「哪些应用被 injector 点名」，不看该模板有没有规则
+            // ——应用段只写 ON 时模板没有规则，但仍代表该应用被注入，被动全局要带出来
+            val hasExplicit = packageName.isNotEmpty() &&
+                    activeValues.any { it.applyToApp?.contains(packageName) == true }
             // 优先级：应用专属 → 传统全局 → 被动全局（与模板创建/合并顺序无关）
             orderByScope(filtered, packageName, hasExplicit)
         }
@@ -185,10 +198,9 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
      */
     fun getApplicableTemplates(packageName: String): List<Template> =
         cached("$APPLICABLE_CACHE_PREFIX$packageName") {
-            val hasExplicit = packageName.isNotEmpty() && mergedValues.any {
-                !isRuleless(it) && it.applyToApp?.contains(packageName) == true
-            }
-            orderByScope(mergedValues, packageName, hasExplicit)
+            val hasExplicit = packageName.isNotEmpty() &&
+                    activeValues.any { it.applyToApp?.contains(packageName) == true }
+            orderByScope(activeValues, packageName, hasExplicit)
         }
 
     /**
@@ -293,13 +305,10 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
                     t.allowPaths?.any { FileUtils.contains(resolveRulePath(it), data) } == true
                 }) return@map false
             // 拒绝检查：任一模板拒绝则拦截
-            // 但若存在显式（非全局）模板明确设置 enable_sandbox=false，
-            // 则全局模板的沙盒不应对此包生效，由显式模板按自身规则决定
-            val globalSandboxOverridden = templates.any { t ->
-                !t.enableSandbox && (t.applyToApp?.contains("*") != true)
-            }
+            // 但若应用模板显式关闭了沙盒，全局模板的沙盒不应对此包生效，由应用模板按自身规则决定
+            val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
             templates.any { template ->
-                // 沙盒开启 → 拒绝所有媒体类型（全局模板的沙盒被显式模板覆盖时跳过）
+                // 沙盒开启 → 拒绝所有媒体类型（全局模板的沙盒被应用模板显式关闭时跳过）
                 if (template.enableSandbox && !(globalSandboxOverridden && template.applyToApp?.contains("*") == true)) {
                     return@any true
                 }
@@ -477,4 +486,30 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
                 PathMapping(resolveRulePath(rule.target), resolveRulePath(rule.source))
             }
         }
+}
+
+/**
+ * 全局模板（apply_to_app 含 "*"）的沙盒是否被应用模板显式关闭。
+ *
+ * 只有本地模板能作为「显式关闭」的凭证：远程应用模板的 enable_sandbox 是 injector 侧的原始
+ * 开关，应用段不写 SANDBOX（继承全局）与显式写 OFF 在广播里都是 false，广播没有「是否显式
+ * 声明」的字段，把远程的 false 当成关闭会抹掉 [GLOBAL] SANDBOX 的继承。
+ */
+internal fun List<Template>.sandboxDisabledByExplicitTemplate(): Boolean = any { template ->
+    !template.enableSandbox &&
+            template.source != Template.SOURCE_REMOTE &&
+            template.applyToApp?.contains("*") != true
+}
+
+/**
+ * 沙盒是否对这份模板列表整体生效。
+ *
+ * 与 [Templates.applyTemplates] 的判定同源：全局模板的沙盒被应用模板显式关闭时对它不生效，
+ * 应用模板自己开启的沙盒始终生效。
+ */
+internal fun sandboxEffective(templates: List<Template>): Boolean {
+    val overridden = templates.sandboxDisabledByExplicitTemplate()
+    return templates.any { template ->
+        template.enableSandbox && !(overridden && template.applyToApp?.contains("*") == true)
+    }
 }

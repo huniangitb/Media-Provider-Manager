@@ -118,9 +118,9 @@ fun RemoteConfigScreen(
         val remoteJson = binderViewModel.readRemoteSp()
         if (!remoteJson.isNullOrBlank()) {
             val parsed = runCatching {
-                Templates(remoteJson).values.sortedWith(
-                    collatorComparator { it.templateName }
-                )
+                Templates(remoteJson).values
+                    .map { it.copy(source = Template.SOURCE_REMOTE) }
+                    .sortedWith(collatorComparator { it.templateName })
             }.getOrDefault(emptyList())
             remoteTemplates = parsed
         } else {
@@ -340,8 +340,14 @@ fun RemoteConfigScreen(
                             )
                         }
                     } else {
+                        // 全局模板的沙盒是应用模板「不写 SANDBOX」时的继承来源
+                        val globalSandboxOn = remoteTemplates.any { template ->
+                            template.injectEnable != false &&
+                                    template.enableSandbox &&
+                                    template.applyToApp?.contains("*") == true
+                        }
                         remoteTemplates.forEach { template ->
-                            RemoteTemplateCard(template)
+                            RemoteTemplateCard(template, globalSandboxOn)
                         }
                     }
                 }
@@ -442,8 +448,29 @@ private fun StatusRow(
     }
 }
 
+/** 沙盒状态徽标：图标 + 文案同色，避免和规则行混在一起看不清 */
 @Composable
-private fun RemoteTemplateCard(template: Template) {
+private fun SandboxBadge(text: String, tint: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Default.Shield,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = tint,
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = tint,
+        )
+    }
+}
+
+@Composable
+private fun RemoteTemplateCard(template: Template, globalSandboxOn: Boolean) {
     val context = androidx.compose.ui.platform.LocalContext.current
     Card(
         modifier = Modifier
@@ -472,24 +499,33 @@ private fun RemoteTemplateCard(template: Template) {
                         border = null,
                     )
                 }
-            }
-            if (template.enableSandbox) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Shield,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.tertiary,
-                    )
-                    Text(
-                        text = stringResource(R.string.remote_template_sandbox),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary,
+                // injector 应用段写了 OFF：该应用不注入，模板规则不生效
+                if (template.injectEnable == false) {
+                    Spacer(Modifier.width(8.dp))
+                    SuggestionChip(
+                        onClick = {},
+                        label = {
+                            Text(
+                                text = stringResource(R.string.remote_template_not_injected),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                        border = null,
                     )
                 }
+            }
+            // 沙盒状态：应用模板不写 SANDBOX 时继承 [GLOBAL]，与过滤判定同源
+            when {
+                template.injectEnable == false -> Unit
+                template.enableSandbox -> SandboxBadge(
+                    text = stringResource(R.string.remote_template_sandbox),
+                    tint = MaterialTheme.colorScheme.tertiary,
+                )
+
+                template.applyToApp?.contains("*") != true && globalSandboxOn -> SandboxBadge(
+                    text = stringResource(R.string.remote_template_sandbox_inherited),
+                    tint = MaterialTheme.colorScheme.tertiary,
+                )
             }
             if (!template.hookOperation.isNullOrEmpty()) {
                 Text(

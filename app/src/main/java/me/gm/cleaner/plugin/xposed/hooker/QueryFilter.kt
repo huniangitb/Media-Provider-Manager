@@ -19,6 +19,7 @@ package me.gm.cleaner.plugin.xposed.hooker
 import android.provider.MediaStore.Files.FileColumns
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.Templates
+import me.gm.cleaner.plugin.model.sandboxEffective
 import me.gm.cleaner.plugin.xposed.util.FileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 
@@ -197,19 +198,10 @@ internal object QueryFilter {
     }
 
     /**
-     * 沙盒是否生效，逐字复刻 [Templates.applyTemplates] 的判定：
-     * 存在显式（非全局 `*`）模板显式关闭沙盒时，全局模板的沙盒对它不生效。
+     * 沙盒是否生效，与 [Templates.applyTemplates] 共用同一份判定（[sandboxEffective]）：
+     * 全局模板的沙盒只在被本地模板显式关闭时对它不生效。
      */
-    fun isSandboxEffective(templates: List<Template>): Boolean {
-        val globalSandboxOverridden = templates.any { template ->
-            !template.enableSandbox && template.applyToApp?.contains(WILDCARD_PACKAGE) != true
-        }
-        return templates.any { template ->
-            template.enableSandbox &&
-                    !(globalSandboxOverridden &&
-                            template.applyToApp?.contains(WILDCARD_PACKAGE) == true)
-        }
-    }
+    fun isSandboxEffective(templates: List<Template>): Boolean = sandboxEffective(templates)
 
     /**
      * 规则路径 → 数据库里的绝对路径。
@@ -400,7 +392,6 @@ internal object QueryFilter {
     private const val DENY_ALL = "0"
     private const val ROOT_PATH = "/"
     private const val USER_ROOT_TOKEN = "?"
-    private const val WILDCARD_PACKAGE = "*"
     private const val CHILD_PATTERN_SUFFIX = "/%"
     private const val DEFAULT_STORAGE_ROOT = "/storage/emulated/0"
     private val STORAGE_PATH_REGEX = Regex("^/storage/emulated/\\d+(/|${'$'})")
