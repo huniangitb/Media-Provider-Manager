@@ -716,6 +716,46 @@ class TemplatesTest {
         )
     }
 
+    // ------------------------------------- 沙盒下的 _data：展示映射不改成虚拟 source
+
+    private val sandboxRedirect = """
+        [
+          {
+            "template_name": "app-scope",
+            "hook_operation": ["query", "insert"],
+            "apply_to_app": ["com.app.a"],
+            "enable_sandbox": true,
+            "redirect_rules": [{"source": "/Pictures", "target": "/Pictures/@购物/闲鱼"}]
+          }
+        ]
+    """
+
+    @Test
+    fun sandboxedQueriesKeepRedirectLandingPaths() {
+        val templates = load(sandboxRedirect)
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertTrue(sandboxEffective(applicable))
+        val mappings = templates.reverseRedirectMappingsForDisplay(applicable, sandboxed = true)
+        // 沙盒放行的行是落点上的真实文件，_data 不能再改写成 source（应用侧不存在）
+        assertTrue(mappings.isEmpty())
+        assertEquals(
+            "$root/Pictures/@购物/闲鱼/a.jpg",
+            PathMapping.remapAll(mappings, "$root/Pictures/@购物/闲鱼/a.jpg"),
+        )
+    }
+
+    @Test
+    fun nonSandboxedQueriesStillRewriteToSource() {
+        val templates = load(sandboxRedirect.replace("\"enable_sandbox\": true", "\"enable_sandbox\": false"))
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertFalse(sandboxEffective(applicable))
+        val mappings = templates.reverseRedirectMappingsForDisplay(applicable, sandboxed = false)
+        assertEquals(
+            "$root/Pictures/a.jpg",
+            PathMapping.remapAll(mappings, "$root/Pictures/@购物/闲鱼/a.jpg"),
+        )
+    }
+
     // --------------------------------------------- SKIP_SYSTEM_APPS：系统应用跳过全局模板
 
     private val systemPkg = "com.android.system.app"

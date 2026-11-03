@@ -105,7 +105,12 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         val shouldRecord = service.recordingEnabled && !lightweight
         // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
         // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
-        val redirectMappings = templates.reverseRedirectMappings(applicableTemplates)
+        // 沙盒生效时不做改写：沙盒放行的行就是重定向落点上的真实文件，source 只有 MediaProvider
+        // 认识，应用拿它去 stat / open 一定是 ENOENT（选图后报「图片不存在」即此）。
+        val redirectMappings = templates.reverseRedirectMappingsForDisplay(
+            applicableTemplates,
+            QueryFilter.isSandboxEffective(scopedTemplates),
+        )
         if (scopedTemplates.isEmpty() && !shouldRecord && redirectMappings.isEmpty()) {
             return chain.proceed()
         }

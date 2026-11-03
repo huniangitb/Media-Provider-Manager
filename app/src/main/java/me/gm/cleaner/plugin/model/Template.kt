@@ -568,6 +568,21 @@ class Templates(
                 PathMapping(resolveRulePath(rule.target), resolveRulePath(rule.source))
             }
         }
+
+    /**
+     * 查询结果里 _data 的展示映射。
+     *
+     * 沙盒生效时返回空表：沙盒放行的行都是重定向落点上的真实文件，target 是磁盘上真实存在的
+     * 目录，而 source 只是 MediaProvider 侧的虚拟路径（写入与扫描时由 hook 翻译成 target）。
+     * 应用进程按 _data 自己 stat / open 时只看得到真实文件系统，改写成 source 必然得到一条
+     * 不存在的路径，列表里的行反而用不了。
+     * 非沙盒时保持反向改写，让应用看到与它写入时一致的逻辑路径。
+     */
+    fun reverseRedirectMappingsForDisplay(
+        applicableTemplates: List<Template>,
+        sandboxed: Boolean,
+    ): List<PathMapping> =
+        if (sandboxed) emptyList() else reverseRedirectMappings(applicableTemplates)
 }
 
 /**
