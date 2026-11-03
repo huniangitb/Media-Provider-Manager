@@ -65,7 +65,42 @@ class RemoteConfigFetcher(
                 L.e("RemoteConfigFetcher", "STATIC fetch failed", t)
                 return null
             }
-            return TemplateCompat.globalInjectFromStatic(payload)
+            return TemplateCompat.switchesFromStatic(payload).globalInject
+        }
+
+        /**
+         * 最近一次从 STATIC 读到的 SKIP_SYSTEM_APPS。
+         *
+         * 它只出现在广播里（GET 的模板与订阅推送都不带），所以每拿到一份新配置都要随
+         * STATIC 一起刷新。取值未知（旧模块、JNI 未加载）时保持上一次的值：读到 ON 才裁剪
+         * 系统应用的通配模板，读不到时不改动 — 宁可少裁一层，也不把本可能生效的规则藏起来。
+         */
+        @Volatile
+        private var skipSystemAppsEnabled = false
+
+        /** SKIP_SYSTEM_APPS 的当前值；injector 侧默认 ON，未知时按 false 处理（见上） */
+        val skipSystemApps: Boolean get() = skipSystemAppsEnabled
+
+        /**
+         * 读 injector 的全局开关（STATIC 载荷里的 `global.switches`）。
+         *
+         * 一次请求取齐 global_inject 与 skip_system_apps；取不到（JNI 未加载、injector
+         * 不在、旧广播没有 switches）返回 null，调用方保持原值。
+         */
+        internal fun fetchGlobalSwitches(): TemplateCompat.GlobalSwitches? {
+            if (!NativeConfigBridge.ensureLoaded()) return null
+            val payload = try {
+                NativeConfigBridge.nativeFetchConfig("STATIC")
+            } catch (t: Throwable) {
+                L.e("RemoteConfigFetcher", "STATIC fetch failed", t)
+                return null
+            }
+            return TemplateCompat.switchesFromStatic(payload)
+        }
+
+        /** 记住本次读到的开关；null 表示这次读不到，保持原值 */
+        internal fun rememberGlobalSwitches(switches: TemplateCompat.GlobalSwitches?) {
+            switches?.skipSystemApps?.let { skipSystemAppsEnabled = it }
         }
     }
 
@@ -165,9 +200,12 @@ class RemoteConfigFetcher(
         }
 
         RemoteConfigLogBuffer.log("JNI fetch succeeded, ${response.length} chars")
-        val globalInject = fetchGlobalInjectSwitch()
+        val switches = fetchGlobalSwitches()
+        rememberGlobalSwitches(switches)
+        val globalInject = switches?.globalInject
         RemoteConfigLogBuffer.log(
-            "Global inject switch: ${if (globalInject == null) "unavailable" else if (globalInject) "ON" else "OFF"}"
+            "Global inject switch: ${if (globalInject == null) "unavailable" else if (globalInject) "ON" else "OFF"}" +
+                ", skip system apps: ${switches?.skipSystemApps ?: skipSystemApps}"
         )
         return processResponse(TemplateCompat.applyGlobalInject(response, globalInject))
     }

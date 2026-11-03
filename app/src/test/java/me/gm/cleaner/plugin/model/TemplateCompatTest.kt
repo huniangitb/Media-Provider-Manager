@@ -237,6 +237,35 @@ class TemplateCompatTest {
     }
 
     @Test
+    fun globalSwitchesReadSkipSystemApps() {
+        val switches = TemplateCompat.switchesFromStatic(
+            """
+            {
+              "type": "static",
+              "global": { "switches": { "global_inject": "OFF", "skip_system_apps": "on" } }
+            }
+            """.trimIndent()
+        )
+        assertEquals(false, switches.globalInject)
+        assertEquals(true, switches.skipSystemApps)
+    }
+
+    @Test
+    fun globalSwitchesAreUnknownWhenSkipFieldMissing() {
+        // 旧广播没有 skip_system_apps：两者都为 null，调用方保持原有行为
+        val switches = TemplateCompat.switchesFromStatic(
+            """
+            {"type":"static","global":{"switches":{"global_inject":"ON","sandbox":"OFF"}}}
+            """.trimIndent()
+        )
+        assertEquals(true, switches.globalInject)
+        assertNull(switches.skipSystemApps)
+        val absent = TemplateCompat.switchesFromStatic(null)
+        assertNull(absent.globalInject)
+        assertNull(absent.skipSystemApps)
+    }
+
+    @Test
     fun globalInjectSwitchOverwritesOnlyWildcardTemplates() {
         val payload = """
             [

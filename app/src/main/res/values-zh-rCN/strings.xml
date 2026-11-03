@@ -144,6 +144,7 @@
     <string name="app_sandbox_state_explicit">沙盒：应用模板开启</string>
     <string name="app_sandbox_state_inherited">沙盒：继承全局</string>
     <string name="app_injection_disabled_notice">injector 已将该应用设为 OFF，模板规则不生效。</string>
+    <string name="app_system_global_skipped_notice">已开启 SKIP_SYSTEM_APPS：系统应用不套用全局模板。</string>
     <string name="empty_search_hint">请尝试其他关键字，或刷新列表。</string>
     <string name="delete_template_title">删除模板</string>
     <string name="delete_template_message">确定删除模板“%1$s”吗？</string>

@@ -414,7 +414,8 @@ class ConfigSubscriptionService : Service() {
       "global_inject": "OFF",
       "monitor": "ON",
       "sandbox": "OFF",
-      "fuse_direct": "OFF"
+      "fuse_direct": "OFF",
+      "skip_system_apps": "ON"
     },
     "ro_rules": ["/123 云盘/Cache/", "/HyperOS_Sandbox/"],
     "hide_rules": [],
@@ -435,7 +436,8 @@ class ConfigSubscriptionService : Service() {
 }
 ```
 
-- `global.switches`：全局开关（`global_inject`、`monitor`、`sandbox`、`fuse_direct`，值为 `"ON"` / `"OFF"`）
+- `global.switches`：全局开关（`global_inject`、`monitor`、`sandbox`、`fuse_direct`、`skip_system_apps`，值为 `"ON"` / `"OFF"`）
+- `global.switches.skip_system_apps`：为 `"ON"` 时系统应用不套用 `apply_to_app` 含 `"*"` 的全局模板；应用段显式点名该应用的模板照常生效
 - `global.ro_rules` / `hide_rules` / `redirect_rules` / `allow_rules`：各类型规则列表
 - `apps[].inject_enable`：应用注入开关（`"ON"` / `"OFF"`）
 - `app_rules[].content`：规则文件原始内容（JSON 转义字符串）

@@ -78,7 +78,14 @@ data class Template(
     )
 }
 
-class Templates(json: String?, private val remoteValues: List<Template> = emptyList()) {
+class Templates(
+    json: String?,
+    private val remoteValues: List<Template> = emptyList(),
+    /** injector 的 SKIP_SYSTEM_APPS：为 true 时系统应用不吃通配（全局）模板 */
+    private val skipSystemApps: Boolean = false,
+    /** 包名 → 是否系统应用；为空表示无法判定，此时 [skipSystemApps] 不生效 */
+    private val systemAppLookup: ((String) -> Boolean)? = null,
+) {
     private val _values = mutableListOf<Template>()
     val values: List<Template>
         get() = _values
@@ -269,20 +276,28 @@ class Templates(json: String?, private val remoteValues: List<Template> = emptyL
     private fun orderByScope(
         templates: List<Template>, packageName: String, hasExplicit: Boolean
     ): List<Template> {
+        // injector 的 SKIP_SYSTEM_APPS 打开时系统应用根本不会被注入：apply_to_app 含 "*" 的
+        // 模板对它没有意义，只有应用段点名的那份仍然有效（应用段是显式意图，不受该开关裁剪）。
+        val globalSkipped = skipsGlobalTemplates(packageName)
         val explicit = mutableListOf<Template>()
         val global = mutableListOf<Template>()
         val passive = mutableListOf<Template>()
         for (template in templates) {
             if (!appliesTo(template, packageName, hasExplicit)) continue
-            when {
-                packageName.isNotEmpty() && template.applyToApp?.contains(packageName) == true ->
-                    explicit.add(template)
-
-                isPassiveGlobal(template) -> passive.add(template)
-                else -> global.add(template)
+            if (packageName.isNotEmpty() && template.applyToApp?.contains(packageName) == true) {
+                explicit.add(template)
+                continue
             }
+            if (globalSkipped) continue
+            if (isPassiveGlobal(template)) passive.add(template) else global.add(template)
         }
         return explicit + global + passive
+    }
+
+    /** 该包名是否因 SKIP_SYSTEM_APPS 而需要丢掉通配模板（无法判定是否为系统应用时不丢） */
+    private fun skipsGlobalTemplates(packageName: String): Boolean {
+        if (!skipSystemApps || packageName.isEmpty()) return false
+        return systemAppLookup?.invoke(packageName) == true
     }
 
     /** 无任何规则的模板不参与过滤，避免影响规则生效或产生无意义缓存条目 */

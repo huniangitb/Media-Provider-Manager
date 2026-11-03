@@ -113,20 +113,39 @@ internal object TemplateCompat {
         return array.toString()
     }
 
+    /** injector 的全局开关：取值缺失（旧广播 / 载荷不含该段）时为 null */
+    data class GlobalSwitches(val globalInject: Boolean?, val skipSystemApps: Boolean?)
+
+    /**
+     * 从 injector 的 STATIC 载荷里读全局开关。
+     *
+     * GET 的模板里没有真实开关：GLOBAL 模板的 `global_inject` 是模板字段，
+     * injector 一律填 false，开关本身在 STATIC 的 `global.switches` 里，取值 `"ON"` / `"OFF"`。
+     * 载荷缺这段或取值认不出来时对应字段为 null，调用方据此保持原有行为
+     * （兼容不认识 switches 的旧广播）。
+     */
+    fun switchesFromStatic(payload: String?): GlobalSwitches {
+        if (payload.isNullOrBlank()) return GlobalSwitches(null, null)
+        val root = runCatching { JsonParser.parseString(payload) }.getOrNull()
+        if (root == null || !root.isJsonObject) return GlobalSwitches(null, null)
+        val switches = root.asJsonObject.objectOrNull("global")?.objectOrNull("switches")
+            ?: return GlobalSwitches(null, null)
+        return GlobalSwitches(
+            globalInject = readSwitch(switches, "global_inject"),
+            skipSystemApps = readSwitch(switches, "skip_system_apps"),
+        )
+    }
+
     /**
      * 从 injector 的 STATIC 载荷里读全局注入开关。
      *
-     * GET 的模板里没有真实开关：GLOBAL 模板的 `global_inject` 是模板字段，
-     * injector 一律填 false，开关本身在 STATIC 的 `global.switches.global_inject`
-     * 里，取值 `"ON"` / `"OFF"`。载荷缺这段或取值认不出来时返回 null，
-     * 调用方据此保持模板自带的值（兼容不认识 switches 的旧广播）。
+     * 见 [switchesFromStatic]；取不到时返回 null，调用方保持模板自带的值。
      */
-    fun globalInjectFromStatic(payload: String?): Boolean? {
-        if (payload.isNullOrBlank()) return null
-        val root = runCatching { JsonParser.parseString(payload) }.getOrNull() ?: return null
-        if (!root.isJsonObject) return null
-        val switches = root.asJsonObject.objectOrNull("global")?.objectOrNull("switches") ?: return null
-        val value = switches.get("global_inject") ?: return null
+    fun globalInjectFromStatic(payload: String?): Boolean? =
+        switchesFromStatic(payload).globalInject
+
+    private fun readSwitch(switches: JsonObject, name: String): Boolean? {
+        val value = switches.get(name) ?: return null
         if (!value.isJsonPrimitive || !value.asJsonPrimitive.isString) return null
         return when (value.asString.trim().uppercase()) {
             SWITCH_ON -> true

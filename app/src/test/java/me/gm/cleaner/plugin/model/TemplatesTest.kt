@@ -716,6 +716,81 @@ class TemplatesTest {
         )
     }
 
+    // --------------------------------------------- SKIP_SYSTEM_APPS：系统应用跳过全局模板
+
+    private val systemPkg = "com.android.system.app"
+    private val normalPkg = "com.app.normal"
+
+    private fun skipSystemTemplates(skip: Boolean, withOwnTemplate: Boolean = true) = Templates(
+        null,
+        remoteValues = listOfNotNull(
+            remoteTemplate(
+                name = "GLOBAL",
+                apps = listOf("*"),
+                filterPath = listOf("/Pictures"),
+                globalInject = true,
+            ),
+            if (withOwnTemplate) {
+                remoteTemplate("own", listOf(systemPkg), filterPath = listOf("/DCIM"))
+            } else {
+                null
+            },
+        ),
+        skipSystemApps = skip,
+        systemAppLookup = { it == systemPkg },
+    )
+
+    @Test
+    fun skipSystemAppsOffKeepsGlobalTemplatesForSystemApp() {
+        val templates = skipSystemTemplates(skip = false)
+        // 应用段模板在前，全局模板照旧套过来
+        assertEquals(
+            listOf("own", "GLOBAL"),
+            templates.getApplicableTemplates(systemPkg).map { it.templateName },
+        )
+        assertEquals(
+            listOf("own", "GLOBAL"),
+            templates.getFilteredTemplates("query", systemPkg).map { it.templateName },
+        )
+    }
+
+    @Test
+    fun skipSystemAppsOnDropsGlobalTemplatesForSystemApp() {
+        val templates = skipSystemTemplates(skip = true)
+        // 只剩应用段显式点名的那条
+        assertEquals(listOf("own"), templates.getApplicableTemplates(systemPkg).map { it.templateName })
+        assertEquals(listOf("own"), templates.getFilteredTemplates("query", systemPkg).map { it.templateName })
+        // 连「有显式模板就带出被动全局」的桥也不走了
+        val noOwnTemplate = skipSystemTemplates(skip = true, withOwnTemplate = false)
+        assertTrue(noOwnTemplate.getApplicableTemplates(systemPkg).isEmpty())
+        assertTrue(noOwnTemplate.getFilteredTemplates("query", systemPkg).isEmpty())
+    }
+
+    @Test
+    fun skipSystemAppsOnStillAppliesGlobalTemplatesToNormalApp() {
+        val templates = skipSystemTemplates(skip = true)
+        assertEquals(listOf("GLOBAL"), templates.getApplicableTemplates(normalPkg).map { it.templateName })
+        assertEquals(listOf("GLOBAL"), templates.getFilteredTemplates("query", normalPkg).map { it.templateName })
+    }
+
+    @Test
+    fun skipSystemAppsWithoutLookupKeepsGlobalTemplates() {
+        // 拿不到系统应用判定（PM 查不到）时按普通应用处理，不能把全局模板整体丢掉
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    name = "GLOBAL",
+                    apps = listOf("*"),
+                    filterPath = listOf("/Pictures"),
+                    globalInject = true,
+                ),
+            ),
+            skipSystemApps = true,
+        )
+        assertEquals(listOf("GLOBAL"), templates.getApplicableTemplates(systemPkg).map { it.templateName })
+    }
+
     @Test
     fun snapshotOverloadsMatchPackageLookup() {
         val templates = load(scopedRedirects)

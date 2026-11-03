@@ -105,6 +105,7 @@ fun AppDetailScreen(
     packageName: String,
     label: String?,
     templates: List<Template> = emptyList(),
+    systemGlobalSkipped: Boolean = false,
     onNavigateBack: () -> Unit,
     onCreateTemplate: () -> Unit,
     onEditTemplate: (Template) -> Unit,
@@ -123,9 +124,9 @@ fun AppDetailScreen(
     } else {
         activeTemplates.filter { template ->
             val apps = template.applyToApp ?: emptyList()
-            packageName in apps ||
-                    ("*" in apps && template.globalInject) ||
-                    ("*" in apps && !template.globalInject && hasExplicitTemplate)
+            // SKIP_SYSTEM_APPS 开着时系统应用只认应用段点名的模板，全局模板一律不套
+            (packageName in apps || (!systemGlobalSkipped && ("*" in apps &&
+                    (template.globalInject || !template.globalInject && hasExplicitTemplate))))
         }
     }
     // 沙盒生效状态与过滤判定同源：应用模板显式开启，或应用段没写 SANDBOX 时继承 [GLOBAL]
@@ -140,6 +141,11 @@ fun AppDetailScreen(
     }
     val injectionNotice = if (injectionDisabled) {
         stringResource(R.string.app_injection_disabled_notice)
+    } else {
+        null
+    }
+    val systemSkipNotice = if (systemGlobalSkipped) {
+        stringResource(R.string.app_system_global_skipped_notice)
     } else {
         null
     }
@@ -201,10 +207,13 @@ fun AppDetailScreen(
                     supporting = packageName,
                 )
             }
-            if (injectionNotice != null || sandboxStatusText != null) {
+            if (injectionNotice != null || systemSkipNotice != null ||
+                sandboxStatusText != null
+            ) {
                 item {
                     AppRuleStatusCard(
                         injectionNotice = injectionNotice,
+                        systemSkipNotice = systemSkipNotice,
                         sandboxStatus = sandboxStatusText,
                     )
                 }
@@ -414,9 +423,16 @@ private fun AppOverviewCard(
     }
 }
 
-/** 应用当前的规则生效状态：注入开关（injector 侧的 OFF）与沙盒结果（含继承 [GLOBAL]） */
+/**
+ * 应用当前的规则生效状态：注入开关（injector 侧的 OFF）、系统应用跳过全局模板（SKIP_SYSTEM_APPS）
+ * 与沙盒结果（含继承 [GLOBAL]）
+ */
 @Composable
-private fun AppRuleStatusCard(injectionNotice: String?, sandboxStatus: String?) {
+private fun AppRuleStatusCard(
+    injectionNotice: String?,
+    systemSkipNotice: String?,
+    sandboxStatus: String?,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = androidx.compose.material3.CardDefaults.cardColors(
@@ -428,6 +444,13 @@ private fun AppRuleStatusCard(injectionNotice: String?, sandboxStatus: String?) 
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             injectionNotice?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            systemSkipNotice?.let {
                 Text(
                     text = it,
                     style = MaterialTheme.typography.bodyMedium,

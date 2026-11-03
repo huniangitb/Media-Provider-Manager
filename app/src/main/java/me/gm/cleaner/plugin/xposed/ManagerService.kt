@@ -17,6 +17,7 @@
 package me.gm.cleaner.plugin.xposed
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.res.Resources
 import android.database.Cursor
@@ -44,6 +45,7 @@ import me.gm.cleaner.plugin.xposed.hooker.FuseEventBridge
 import me.gm.cleaner.plugin.xposed.hooker.QueryCircuitBreaker
 import me.gm.cleaner.plugin.xposed.hooker.ScanQueryClient
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -71,6 +73,9 @@ class ManagerService : IManagerService.Stub() {
     private var configSubscriptionManager: ConfigSubscriptionManager? = null
 
     private var appUid: Int = -1
+
+    /** [isSystemPackage] 的按包缓存：模板过滤在每次查询/readdir 的热路径上，不宜每次跨进程问 PackageManager */
+    private val systemAppCache = ConcurrentHashMap<String, Boolean>()
 
     /**
      * 用量记录的唯一写者：SQL 打开/迁移/写入/清理/关闭都在它自己的 worker 线程上，
@@ -339,7 +344,33 @@ class ManagerService : IManagerService.Stub() {
         } else {
             remoteConfigFetcher?.cachedTemplates ?: ConfigSubscriptionManager.cachedTemplates
         }
-        ruleSp.templates = Templates(ruleSp.read(), remoteValues = remoteValues)
+        ruleSp.templates = Templates(
+            ruleSp.read(),
+            remoteValues = remoteValues,
+            skipSystemApps = RemoteConfigFetcher.skipSystemApps,
+            systemAppLookup = ::isSystemPackage,
+        )
+    }
+
+    /**
+     * 包名 → 是否系统应用。
+     *
+     * SKIP_SYSTEM_APPS 的语义在 injector 侧是「不注入系统应用」，因此这里要按与它一致的
+     * 口径判定：预装应用（FLAG_SYSTEM）与系统应用的更新（FLAG_UPDATED_SYSTEM_APP）。
+     * 查询结果按包名缓存——这个判定在每次 readdir / 查询的模板过滤里都要走，而
+     * PackageManager 调用是跨进程的；解析不到（已卸载、包管理器异常）按非系统应用处理，
+     * 宁可多套一层模板，也不把普通应用的规则丢掉。
+     */
+    private fun isSystemPackage(packageName: String): Boolean {
+        systemAppCache[packageName]?.let { return it }
+        val isSystem = try {
+            val flags = context.packageManager.getApplicationInfo(packageName, 0).flags
+            flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        } catch (t: Throwable) {
+            false
+        }
+        systemAppCache[packageName] = isSystem
+        return isSystem
     }
 
     /**
@@ -623,6 +654,7 @@ class ManagerService : IManagerService.Stub() {
         RemoteConfigLogBuffer.log("Root preferences reloaded, auto sync: ${remoteAutoSyncEnabled()}")
 
         ruleSp.reload()
+        systemAppCache.clear()
         RemoteConfigLogBuffer.log("Local templates reloaded: ${ruleSp.templates.values.size}")
 
         val fetcher = remoteConfigFetcher
@@ -664,6 +696,7 @@ class ManagerService : IManagerService.Stub() {
             put("isSubscribed", subscribed)
             put("subscribeStatus", ConfigSubscriptionManager.subscribeStatus)
             put("autoSync", remoteAutoSyncEnabled())
+            put("skipSystemApps", RemoteConfigFetcher.skipSystemApps)
             put("lastStartError", ConfigSubscriptionManager.lastStartError ?: JSONObject.NULL)
         }
         return status.toString()

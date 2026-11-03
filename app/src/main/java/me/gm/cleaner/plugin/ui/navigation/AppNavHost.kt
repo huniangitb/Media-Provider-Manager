@@ -1,5 +1,6 @@
 package me.gm.cleaner.plugin.ui.navigation
 
+import android.content.pm.ApplicationInfo
 import android.util.SparseArray
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -8,6 +9,7 @@ import androidx.compose.runtime.livedata.observeAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
@@ -59,6 +61,17 @@ fun AppNavHost(
         fuseEventStatus = withContext(Dispatchers.IO) { binderViewModel.getFuseEventStatus() }
     }
 
+    // SKIP_SYSTEM_APPS 开关（随远程配置一起更新）：开着时系统应用不套全局模板
+    var skipSystemApps by remember { mutableStateOf(false) }
+    LaunchedEffect(templateJson, rootSpJson) {
+        skipSystemApps = withContext(Dispatchers.IO) {
+            runCatching {
+                val status = binderViewModel.getRemoteConfigStatus() ?: return@runCatching false
+                org.json.JSONObject(status).optBoolean("skipSystemApps", false)
+            }.getOrDefault(false)
+        }
+    }
+
     // 本地模板（来自 rule 文件，不合并远程）
     var localTemplateList by remember { mutableStateOf<List<Template>>(emptyList()) }
     LaunchedEffect(templateJson) {
@@ -102,10 +115,20 @@ fun AppNavHost(
         }
         composable<AppRoute.AppDetail> { backStackEntry ->
             val route = backStackEntry.toRoute<AppRoute.AppDetail>()
+            val context = LocalContext.current
+            val systemApp = remember(route.packageName) {
+                runCatching {
+                    val flags = context.packageManager
+                        .getApplicationInfo(route.packageName, 0).flags
+                    flags and (ApplicationInfo.FLAG_SYSTEM or
+                            ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                }.getOrDefault(false)
+            }
             AppDetailScreen(
                 packageName = route.packageName,
                 label = route.label,
                 templates = mergedTemplates,
+                systemGlobalSkipped = skipSystemApps && systemApp,
                 onNavigateBack = { navController.popBackStack() },
                 onCreateTemplate = {
                     navController.navigate(

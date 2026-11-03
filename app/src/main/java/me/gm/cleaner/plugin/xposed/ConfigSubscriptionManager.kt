@@ -73,10 +73,10 @@ class ConfigSubscriptionManager(
                             try {
                                 subscribeStatus = "active"
                                 RemoteConfigLogBuffer.log("Subscribe received: $json")
-                                // 推送载荷与 GET 一样不带全局注入开关，按 STATIC 的当前值补齐
-                                val body = TemplateCompat.applyGlobalInject(
-                                    json, RemoteConfigFetcher.fetchGlobalInjectSwitch()
-                                )
+                                // 推送载荷与 GET 一样不带全局开关，按 STATIC 的当前值补齐
+                                val switches = RemoteConfigFetcher.fetchGlobalSwitches()
+                                RemoteConfigFetcher.rememberGlobalSwitches(switches)
+                                val body = TemplateCompat.applyGlobalInject(json, switches?.globalInject)
                                 val parsed = TemplateCompat.parse(body)
                                 RemoteConfigLogBuffer.log("Subscribe parsed ${parsed.size} templates")
 
