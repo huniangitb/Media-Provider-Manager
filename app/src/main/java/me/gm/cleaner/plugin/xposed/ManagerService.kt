@@ -124,6 +124,18 @@ class ManagerService : IManagerService.Stub() {
     }
 
     /**
+     * 是否把 injector 的 GLOBAL_INJECT 同步到全局模板（默认开启）。
+     *
+     * 关掉后全局模板的注入状态以模板自身配置为准，两侧可以分别调。
+     */
+    private fun syncGlobalInjectEnabled(): Boolean = try {
+        rootSp.getBoolean(SYNC_GLOBAL_INJECT_PREFERENCE_KEY, true)
+    } catch (t: Throwable) {
+        L.e("ManagerService", "Invalid '$SYNC_GLOBAL_INJECT_PREFERENCE_KEY' preference, using default", t)
+        true
+    }
+
+    /**
      * 事件补扫（P3）：订阅 \`nsp_fs_events\`，把 \`write_done\` 变成延迟扫描。
      *
      * 惰性创建：onCreate 时模块的 Resources 还没挂上，日志/字符串都不可用；
@@ -198,6 +210,9 @@ class ManagerService : IManagerService.Stub() {
             usageRecordPreferenceEnabled(),
             ::dispatchMediaChangeInternal,
         )
+
+        // 「同步全局注入」是本地策略，必须在第一次拉取/推送合并之前生效
+        RemoteConfigFetcher.setFollowGlobalInject(syncGlobalInjectEnabled())
 
         // 初始化远程配置
         initRemoteConfig()
@@ -349,6 +364,8 @@ class ManagerService : IManagerService.Stub() {
             remoteValues = remoteValues,
             skipSystemApps = RemoteConfigFetcher.skipSystemApps,
             systemAppLookup = ::isSystemPackage,
+            // 只保留本用户的段（工作资料/应用分身同名包各一段）；用户号未知时不裁剪
+            processUserId = if (appUid >= 0) appUid / PER_USER_UID_RANGE else null,
         )
     }
 
@@ -647,6 +664,7 @@ class ManagerService : IManagerService.Stub() {
         RemoteConfigLogBuffer.log("=== reloadFromDisk called from client ===")
 
         rootSp.reload()
+        RemoteConfigFetcher.setFollowGlobalInject(syncGlobalInjectEnabled())
         applyCircuitBreakerPreferences()
         applyRemoteAutoSyncPreference()
         applyFuseEventPreference()
@@ -697,6 +715,7 @@ class ManagerService : IManagerService.Stub() {
             put("subscribeStatus", ConfigSubscriptionManager.subscribeStatus)
             put("autoSync", remoteAutoSyncEnabled())
             put("skipSystemApps", RemoteConfigFetcher.skipSystemApps)
+            put("followGlobalInject", RemoteConfigFetcher.followGlobalInject)
             put("lastStartError", ConfigSubscriptionManager.lastStartError ?: JSONObject.NULL)
         }
         return status.toString()
@@ -812,6 +831,12 @@ class ManagerService : IManagerService.Stub() {
 
         /** FUSE 事件补扫开关（默认开启）；见 [fuseEventScanEnabled]。 */
         const val FUSE_EVENT_SCAN_PREFERENCE_KEY = "fuse_event_scan"
+
+        /** 「同步全局注入」开关（默认开启）；见 [syncGlobalInjectEnabled]。 */
+        const val SYNC_GLOBAL_INJECT_PREFERENCE_KEY = "sync_global_inject"
+
+        /** 一个用户占用的 UID 区间；uid 除以它就是用户号。 */
+        private const val PER_USER_UID_RANGE = 100000
 
         /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
         private val EMPTY_RECORD_COLUMNS = arrayOf("id")

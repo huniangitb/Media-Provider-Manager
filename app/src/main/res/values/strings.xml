@@ -244,6 +244,8 @@
     <string name="remote_auto_sync_state">Auto Sync</string>
     <string name="remote_auto_sync_on">Enabled</string>
     <string name="remote_auto_sync_off">Disabled (manual pull)</string>
+    <string name="sync_global_inject_title">Follow global inject</string>
+    <string name="sync_global_inject_summary">Apply the Fuse-Proxy global_inject switch to wildcard templates. When off, each template keeps its own inject state.</string>
     <string name="scan_redirect_title">Rewrite media scan path</string>
     <string name="scan_redirect_summary">When an app asks the scanner for a redirected path, scan the real file so it appears in the gallery right away. Uses local rules until Fuse-Proxy is available.</string>
     <string name="scan_query_status_title">FUSE query channel</string>

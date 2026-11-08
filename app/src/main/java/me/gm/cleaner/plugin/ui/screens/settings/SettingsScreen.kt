@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -87,6 +88,10 @@ fun SettingsScreen(
     var fuseEventScan by remember(rootSpJson) {
         mutableStateOf(prefs.optBoolean(ManagerService.FUSE_EVENT_SCAN_PREFERENCE_KEY, true))
     }
+    // 同步全局注入：默认开启；关闭后全局模板的注入状态以模板自身配置为准
+    var syncGlobalInject by remember(rootSpJson) {
+        mutableStateOf(prefs.optBoolean(ManagerService.SYNC_GLOBAL_INJECT_PREFERENCE_KEY, true))
+    }
     // 0 = 关闭熔断；键缺省时用 QueryCircuitBreaker 的默认阈值，与 hook 侧读到的一致
     var queryRateLimit by remember(rootSpJson) {
         mutableStateOf(
@@ -116,7 +121,7 @@ fun SettingsScreen(
     val fuseEventScans = remember(fuseEventStatus) {
         runCatching { JSONObject(fuseEventStatus ?: "").optInt("scans", 0) }.getOrDefault(0)
     }
-    // 五个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
+    // 六个设置项共用 root 配置：写回时都要带上其它项的值，否则会把对方覆盖成默认
     val persistRootSettings: () -> Unit = {
         val updated = JSONObject(prefs.toString())
         updated.put("usage_record", usageRecord)
@@ -124,6 +129,7 @@ fun SettingsScreen(
         updated.put(ManagerService.REMOTE_AUTO_SYNC_PREFERENCE_KEY, remoteAutoSync)
         updated.put(ManagerService.SCAN_REDIRECT_PREFERENCE_KEY, scanRedirect)
         updated.put(ManagerService.FUSE_EVENT_SCAN_PREFERENCE_KEY, fuseEventScan)
+        updated.put(ManagerService.SYNC_GLOBAL_INJECT_PREFERENCE_KEY, syncGlobalInject)
         onRootSettingsChange(updated.toString())
     }
 
@@ -200,6 +206,17 @@ fun SettingsScreen(
                             icon = Icons.Default.CloudSync,
                             onCheckedChange = { newValue ->
                                 remoteAutoSync = newValue
+                                persistRootSettings()
+                            },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.sync_global_inject_title),
+                            summary = stringResource(R.string.sync_global_inject_summary),
+                            checked = syncGlobalInject,
+                            icon = Icons.Default.Sync,
+                            onCheckedChange = { newValue ->
+                                syncGlobalInject = newValue
                                 persistRootSettings()
                             },
                         )

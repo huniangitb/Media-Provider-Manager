@@ -76,7 +76,10 @@ class ConfigSubscriptionManager(
                                 // 推送载荷与 GET 一样不带全局开关，按 STATIC 的当前值补齐
                                 val switches = RemoteConfigFetcher.fetchGlobalSwitches()
                                 RemoteConfigFetcher.rememberGlobalSwitches(switches)
-                                val body = TemplateCompat.applyGlobalInject(json, switches?.globalInject)
+                                // 本地关掉「同步全局注入」时保留推送里的原值
+                                val injectOverride =
+                                    if (RemoteConfigFetcher.followGlobalInject) switches?.globalInject else null
+                                val body = TemplateCompat.applyGlobalInject(json, injectOverride)
                                 val parsed = TemplateCompat.parse(body)
                                 RemoteConfigLogBuffer.log("Subscribe parsed ${parsed.size} templates")
 

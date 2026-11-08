@@ -36,6 +36,10 @@ data class Template(
     @field:SerializedName("enable_sandbox") val enableSandbox: Boolean = false,
     // injector 应用段的注入使能：false 表示该段写了 OFF，其规则在 injector 侧不生效
     @field:SerializedName("inject_enable") val injectEnable: Boolean? = null,
+    // enable_sandbox 是否段内显式写的：false = 继承 [GLOBAL] 的同名开关
+    @field:SerializedName("sandbox_explicit") val sandboxExplicit: Boolean? = null,
+    // 该段所属用户（工作资料 / 应用分身）：同一包名在不同用户下各有一段
+    @field:SerializedName("user_id") val userId: Int? = null,
     // 只读路径列表，匹配的文件/目录不可写入（远程配置专用）
     @field:SerializedName("read_only_path") val readOnlyPaths: List<String>? = null,
     // 放行路径列表，此路径下的文件不受 permittedMediaTypes 限制
@@ -85,17 +89,23 @@ class Templates(
     private val skipSystemApps: Boolean = false,
     /** 包名 → 是否系统应用；为空表示无法判定，此时 [skipSystemApps] 不生效 */
     private val systemAppLookup: ((String) -> Boolean)? = null,
+    /** 本进程所在用户；为空表示不按用户裁剪（管理端要能看到并编辑全部用户的段） */
+    private val processUserId: Int? = null,
 ) {
     private val _values = mutableListOf<Template>()
     val values: List<Template>
         get() = _values
 
-    /** 本地 + 远程（优先级：本地 > 远程，同名去重） */
+    /** 模板的身份键：同一包名在不同用户下各有一段，只按名字去重会互相覆盖 */
+    private fun identityKey(template: Template): String =
+        "${template.templateName}#${template.userId ?: 0}"
+
+    /** 本地 + 远程（优先级：本地 > 远程，同名同用户去重） */
     private val mergedValues: List<Template> by lazy {
         _values.toMutableList().apply {
-            val localNames = _values.map { it.templateName }.toSet()
+            val localKeys = _values.map { identityKey(it) }.toSet()
             for (rt in remoteValues) {
-                if (rt.templateName !in localNames) {
+                if (identityKey(rt) !in localKeys) {
                     add(rt.copy(source = Template.SOURCE_REMOTE))
                 }
             }
@@ -161,11 +171,15 @@ class Templates(
             // 旧配置兼容：规整历史键名与缺省值，逐条解析；坏条目只跳过该条，
             // 不再用 require() 让整份配置失效（那样一条坏模板会清空所有规则）。
             val parsed = TemplateCompat.parse(json)
-            // 同名模板只保留第一条（旧版本可能产生重名，同样不该禁用全部规则）
+            // 同名模板只保留第一条（旧版本可能产生重名，同样不该禁用全部规则）；
+            // 键里带上 user_id：应用分身/工作资料的同一包名各有一段，只按名字去重会互相覆盖。
+            // 其他用户的段不进本进程的判定表——规则按进程所属用户生效。
             val unique = LinkedHashMap<String, Template>()
             for (template in parsed) {
-                if (unique.putIfAbsent(template.templateName, template) != null) {
-                    L.e("Templates", "dropped duplicate template name ${template.templateName}")
+                if (!belongsToProcessUser(template)) continue
+                val key = identityKey(template)
+                if (unique.putIfAbsent(key, template) != null) {
+                    L.e("Templates", "dropped duplicate template ${key}")
                 }
             }
             // 丢弃无效的重定向规则（宁可少一条规则，也不能把整个存储重定向掉）
@@ -298,6 +312,19 @@ class Templates(
     private fun skipsGlobalTemplates(packageName: String): Boolean {
         if (!skipSystemApps || packageName.isEmpty()) return false
         return systemAppLookup?.invoke(packageName) == true
+    }
+
+    /**
+     * 该段是否属于本进程所在用户。
+     *
+     * [processUserId] 为空（管理端界面）时一律保留，用户要能看到并编辑其他用户的段；
+     * 段内没写 user_id 或写 0 时按主用户处理——旧版 injector 只发 user 0 的段。
+     */
+    private fun belongsToProcessUser(template: Template): Boolean {
+        val owner = template.userId ?: return true
+        if (owner == 0) return true
+        val mine = processUserId ?: return true
+        return owner == mine
     }
 
     /** 无任何规则的模板不参与过滤，避免影响规则生效或产生无意义缓存条目 */

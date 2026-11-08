@@ -212,6 +212,8 @@
     <string name="remote_auto_sync_state">自动同步</string>
     <string name="remote_auto_sync_on">已开启</string>
     <string name="remote_auto_sync_off">已关闭（手动拉取）</string>
+    <string name="sync_global_inject_title">同步全局注入</string>
+    <string name="sync_global_inject_summary">跟随 Fuse-Proxy 的 global_inject 开关改写通配模板的注入状态。关闭后以模板自身的配置为准。</string>
     <string name="scan_redirect_title">改写媒体扫描路径</string>
     <string name="scan_redirect_summary">应用请求扫描被重定向的路径时，改为扫描真实文件，让文件立刻出现在相册里。当前使用本地规则，接入 Fuse-Proxy 后改由它裁定。</string>
     <string name="scan_query_status_title">FUSE 查询通道</string>

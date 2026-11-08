@@ -78,8 +78,33 @@ class RemoteConfigFetcher(
         @Volatile
         private var skipSystemAppsEnabled = false
 
-        /** SKIP_SYSTEM_APPS 的当前值；injector 侧默认 ON，未知时按 false 处理（见上） */
-        val skipSystemApps: Boolean get() = skipSystemAppsEnabled
+        /**
+         * 是否把 injector 的 GLOBAL_INJECT 同步到全局模板（本地开关，默认开）。
+         *
+         * 关掉后全局模板的注入状态以模板自身配置为准，两侧可以分别调。
+         */
+        @Volatile
+        private var followGlobalInjectEnabled = true
+
+        /** 最近一次从 STATIC 读到的 GLOBAL_INJECT；未知时 false（不做收窄） */
+        @Volatile
+        private var globalInjectEnabled = false
+
+        /**
+         * SKIP_SYSTEM_APPS 的当前值。
+         *
+         * injector 侧它只收窄 GLOBAL_INJECT 的作用域（全局注入关掉时它不单独生效），
+         * 这里同样要求全局注入成立；显式点名的应用段本来就不受它影响。
+         * 未知（旧模块、JNI 未加载）时按 false 处理（见上）。
+         */
+        val skipSystemApps: Boolean get() = skipSystemAppsEnabled && globalInjectEnabled
+
+        /** 是否用 GLOBAL_INJECT 覆盖全局模板；跟着本地「同步全局注入」开关走 */
+        val followGlobalInject: Boolean get() = followGlobalInjectEnabled
+
+        internal fun setFollowGlobalInject(enabled: Boolean) {
+            followGlobalInjectEnabled = enabled
+        }
 
         /**
          * 读 injector 的全局开关（STATIC 载荷里的 `global.switches`）。
@@ -101,6 +126,7 @@ class RemoteConfigFetcher(
         /** 记住本次读到的开关；null 表示这次读不到，保持原值 */
         internal fun rememberGlobalSwitches(switches: TemplateCompat.GlobalSwitches?) {
             switches?.skipSystemApps?.let { skipSystemAppsEnabled = it }
+            switches?.globalInject?.let { globalInjectEnabled = it }
         }
     }
 
@@ -202,10 +228,12 @@ class RemoteConfigFetcher(
         RemoteConfigLogBuffer.log("JNI fetch succeeded, ${response.length} chars")
         val switches = fetchGlobalSwitches()
         rememberGlobalSwitches(switches)
-        val globalInject = switches?.globalInject
+        // 本地关掉「同步全局注入」时不去覆盖模板：全局模板用自己配置里的值
+        val globalInject = if (followGlobalInject) switches?.globalInject else null
         RemoteConfigLogBuffer.log(
             "Global inject switch: ${if (globalInject == null) "unavailable" else if (globalInject) "ON" else "OFF"}" +
-                ", skip system apps: ${switches?.skipSystemApps ?: skipSystemApps}"
+                ", skip system apps: ${switches?.skipSystemApps ?: skipSystemApps}" +
+                ", follow: ${followGlobalInject}"
         )
         return processResponse(TemplateCompat.applyGlobalInject(response, globalInject))
     }

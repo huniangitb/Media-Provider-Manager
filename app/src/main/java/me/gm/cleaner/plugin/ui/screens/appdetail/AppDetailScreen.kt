@@ -131,8 +131,9 @@ fun AppDetailScreen(
     }
     // 沙盒生效状态与过滤判定同源：应用模板显式开启，或应用段没写 SANDBOX 时继承 [GLOBAL]
     val sandboxEnabled = sandboxEffective(appTemplates)
+    // 段内显式写了 SANDBOX 才算显式；没写的继承 [GLOBAL]，不能按生效值反推
     val sandboxExplicit = appTemplates.any { template ->
-        template.enableSandbox && packageName in (template.applyToApp ?: emptyList())
+        template.sandboxExplicit == true && packageName in (template.applyToApp ?: emptyList())
     }
     val sandboxStatusText = when {
         !sandboxEnabled -> null

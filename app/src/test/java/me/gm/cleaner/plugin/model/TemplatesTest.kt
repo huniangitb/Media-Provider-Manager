@@ -831,6 +831,56 @@ class TemplatesTest {
         assertEquals(listOf("GLOBAL"), templates.getApplicableTemplates(systemPkg).map { it.templateName })
     }
 
+    // ---------------------------------------------------------------- 用户维度 / 沙箱显式位
+
+    @Test
+    fun sameNameInDifferentUsersIsKept() {
+        // 应用分身/工作资料的同一包名各有一段：去重键带上 user_id 才不会被后到的那条覆盖
+        val json = """
+            [
+              {"template_name": "dual", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.dual"], "user_id": 0, "permitted_media_types": [1]},
+              {"template_name": "dual", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.dual"], "user_id": 10, "permitted_media_types": [2]}
+            ]
+        """.trimIndent()
+        // 管理端（不传 processUserId）两个用户的段都要看得到
+        assertEquals(2, Templates(json).values.size)
+        // 工作资料进程：两段都进判定表（主用户段一直保留，缺 user_id 的旧配置也按主用户算）
+        assertEquals(
+            listOf(0, 10),
+            Templates(json, processUserId = 10)
+                .getApplicableTemplates("com.app.dual").map { it.userId },
+        )
+        // 主用户进程：不吃其他用户的段，否则分身规则会漏到本用户
+        assertEquals(
+            listOf(0),
+            Templates(json, processUserId = 0)
+                .getApplicableTemplates("com.app.dual").map { it.userId },
+        )
+    }
+
+    @Test
+    fun sandboxExplicitTellsInheritedFromExplicit() {
+        val templates = load(
+            """
+            [
+              {"template_name": "inherit", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.s"], "enable_sandbox": false},
+              {"template_name": "explicit", "hook_operation": ["query"],
+               "apply_to_app": ["com.app.s"], "enable_sandbox": false, "sandbox_explicit": true}
+            ]
+            """
+        )
+        val byName = templates.values.associateBy { it.templateName }
+        // 没写 sandbox_explicit 的是旧配置/继承：分不出「段内写了 OFF」，按继承处理
+        assertNull(byName.getValue("inherit").sandboxExplicit)
+        assertTrue(byName.getValue("explicit").sandboxExplicit!!)
+        // 两种情况下 enable_sandbox 都是解析出来的生效值，UI 要靠 explicit 位判断能不能说「继承」
+        assertFalse(byName.getValue("inherit").enableSandbox)
+        assertFalse(byName.getValue("explicit").enableSandbox)
+    }
+
     @Test
     fun snapshotOverloadsMatchPackageLookup() {
         val templates = load(scopedRedirects)

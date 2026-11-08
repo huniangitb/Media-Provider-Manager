@@ -133,6 +133,10 @@ data class Template(
     @SerialName("hook_operation") val hookOperation: List<String> = listOf("query", "insert"),
     @SerialName("apply_to_app") val applyToApp: List<String> = emptyList(),
     @SerialName("enable_sandbox") val enableSandbox: Boolean = false,
+    // enable_sandbox 是段内显式写的还是继承来的
+    @SerialName("sandbox_explicit") val sandboxExplicit: Boolean? = null,
+    // 该段所属用户（工作资料/应用分身）
+    @SerialName("user_id") val userId: Int? = null,
     val monitor: Boolean? = null,
     @SerialName("inject_enable") val injectEnable: Boolean? = null,
     @SerialName("global_inject") val globalInject: Boolean? = null,
@@ -392,7 +396,10 @@ class ConfigSubscriptionService : Service() {
 | `templates[].template_name` | String | `"GLOBAL"`=全局规则，其余为包名 |
 | `templates[].hook_operation` | List\<String\> | 固定 `["query","insert"]`，直接透传 |
 | `templates[].apply_to_app` | List\<String\> | 该模板作用的应用列表 |
-| `templates[].enable_sandbox` | Boolean | 沙盒模式开关 |
+| `templates[].enable_sandbox` | Boolean | 沙盒模式开关（段内写了 `SANDBOX` 时的值；没写时是继承 `[GLOBAL]` 后的结果） |
+| `templates[].sandbox_explicit` | Boolean | 说明 `enable_sandbox` 是段内显式写的还是继承来的：`false` = 继承，`true` = 显式 `ON`/`OFF` |
+| `templates[].user_id` | Int | 该段所属用户（工作资料/应用分身各有一段，同名包靠它与 `scope` 区分） |
+| `templates[].scope` | String | 仅类别段出现，固定 `"category"` |
 | `templates[].global_inject` | Boolean | 全局注入开关（仅 GLOBAL 模板） |
 | `templates[].fuse_direct` | Boolean | FUSE 直通开关（仅 GLOBAL 模板） |
 | `templates[].monitor` | Boolean | 监控开关（仅应用模板） |
@@ -423,8 +430,8 @@ class ConfigSubscriptionService : Service() {
     "allow_rules": []
   },
   "apps": [
-    {"pkg": "com.termux", "user_id": 0, "inject_enable": "OFF"},
-    {"pkg": "com.tencent.mobileqq", "user_id": 0, "inject_enable": "ON"}
+    {"pkg": "com.termux", "user_id": 0, "inject_enable": "OFF", "sandbox": "OFF", "sandbox_explicit": "OFF"},
+    {"pkg": "com.tencent.mobileqq", "user_id": 0, "inject_enable": "ON", "sandbox": "ON", "sandbox_explicit": "ON"}
   ],
   "app_rules": [
     {
@@ -437,9 +444,10 @@ class ConfigSubscriptionService : Service() {
 ```
 
 - `global.switches`：全局开关（`global_inject`、`monitor`、`sandbox`、`fuse_direct`、`skip_system_apps`，值为 `"ON"` / `"OFF"`）
-- `global.switches.skip_system_apps`：为 `"ON"` 时系统应用不套用 `apply_to_app` 含 `"*"` 的全局模板；应用段显式点名该应用的模板照常生效
+- `global.switches.skip_system_apps`：为 `"ON"` 时系统应用不套用 `apply_to_app` 含 `"*"` 的全局模板；应用段显式点名该应用的模板照常生效。它是 `global_inject` 的作用域收窄项——`global_inject` 为 `"OFF"` 时它不单独生效
 - `global.ro_rules` / `hide_rules` / `redirect_rules` / `allow_rules`：各类型规则列表
 - `apps[].inject_enable`：应用注入开关（`"ON"` / `"OFF"`）
+- `apps[].sandbox` / `apps[].sandbox_explicit`：沙盒生效值与是否段内显式写（同 `templates[].sandbox_explicit`）
 - `app_rules[].content`：规则文件原始内容（JSON 转义字符串）
 
 
