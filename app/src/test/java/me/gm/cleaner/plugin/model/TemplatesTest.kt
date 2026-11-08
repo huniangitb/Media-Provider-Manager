@@ -503,6 +503,58 @@ class TemplatesTest {
     }
 
     @Test
+    fun remoteAppSegmentWithExplicitSandboxOffOverridesGlobalSandbox() {
+        // [GLOBAL] SANDBOX ON + [APP] SANDBOX OFF：应用段显式写了 OFF，全局沙盒对它就不再生效。
+        // 应用段的 enable_sandbox 为 false 且 sandbox_explicit 为 true —— 与「没写 SANDBOX 的继承段」
+        // （同样 false，但 explicit 为 false）必须区分开
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), sandbox = true, sandboxExplicit = true),
+                remoteTemplate(
+                    "com.app.a", listOf("com.app.a"), sandbox = false, sandboxExplicit = true,
+                ),
+            ),
+        )
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        assertEquals(listOf("com.app.a", "GLOBAL"), applicable.map { it.templateName })
+        assertFalse(sandboxEffective(applicable))
+        assertEquals(
+            listOf(false),
+            templates.applyTemplates(applicable, listOf("$root/DCIM/a.jpg"), listOf("image/jpeg")),
+        )
+        // 只声明沙盒 OFF 的应用段不算「无规则模板」：它得留在过滤结果里，否则全局沙盒照旧压下来
+        assertEquals(
+            listOf("com.app.a", "GLOBAL"),
+            templates.getFilteredTemplates("query", "com.app.a").map { it.templateName },
+        )
+        // 对照组：没写 SANDBOX 的应用段（explicit=false）照旧继承全局沙盒
+        val inheriting = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), sandbox = true, sandboxExplicit = true),
+                remoteTemplate(
+                    "com.app.b", listOf("com.app.b"), sandbox = false, sandboxExplicit = false,
+                ),
+            ),
+        )
+        assertTrue(sandboxEffective(inheriting.getApplicableTemplates("com.app.b")))
+    }
+
+    @Test
+    fun remoteAppSegmentWithExplicitSandboxOnKeepsSandbox() {
+        // 全局关、应用段显式开：应用自己开着沙盒，不受全局开关影响
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate("GLOBAL", listOf("*"), sandbox = false, sandboxExplicit = true),
+                remoteTemplate("com.app.a", listOf("com.app.a"), sandbox = true, sandboxExplicit = true),
+            ),
+        )
+        assertTrue(sandboxEffective(templates.getApplicableTemplates("com.app.a")))
+    }
+
+    @Test
     fun injectionDisabledAppTemplateStopsApplyingItsRules() {
         // 应用段写 OFF（inject_enable=false）：该应用不注入，规则不生效，也不再算显式模板，
         // 因此被动全局模板同样带不出来
@@ -641,6 +693,7 @@ class TemplatesTest {
         name: String,
         apps: List<String>,
         sandbox: Boolean = false,
+        sandboxExplicit: Boolean? = null,
         injectEnable: Boolean? = null,
         filterPath: List<String>? = null,
         allowPaths: List<String>? = null,
@@ -655,6 +708,7 @@ class TemplatesTest {
         allowPaths = allowPaths,
         redirectRules = redirectRules,
         enableSandbox = sandbox,
+        sandboxExplicit = sandboxExplicit,
         injectEnable = injectEnable,
         globalInject = globalInject,
     )

@@ -514,7 +514,8 @@ private fun RemoteTemplateCard(template: Template, globalSandboxOn: Boolean) {
                     )
                 }
             }
-            // 沙盒状态：应用模板不写 SANDBOX 时继承 [GLOBAL]，与过滤判定同源
+            // 沙盒状态：应用模板不写 SANDBOX 时继承 [GLOBAL]，与过滤判定同源。
+            // 段内显式写了 SANDBOX（sandbox_explicit）时以段内取值为准，不再报「继承全局」
             when {
                 template.injectEnable == false -> Unit
                 template.enableSandbox -> SandboxBadge(
@@ -522,7 +523,8 @@ private fun RemoteTemplateCard(template: Template, globalSandboxOn: Boolean) {
                     tint = MaterialTheme.colorScheme.tertiary,
                 )
 
-                template.applyToApp?.contains("*") != true && globalSandboxOn -> SandboxBadge(
+                template.applyToApp?.contains("*") != true &&
+                        template.sandboxExplicit != true && globalSandboxOn -> SandboxBadge(
                     text = stringResource(R.string.remote_template_sandbox_inherited),
                     tint = MaterialTheme.colorScheme.tertiary,
                 )

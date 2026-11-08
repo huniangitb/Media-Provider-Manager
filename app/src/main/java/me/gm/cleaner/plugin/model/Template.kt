@@ -327,14 +327,20 @@ class Templates(
         return owner == mine
     }
 
-    /** 无任何规则的模板不参与过滤，避免影响规则生效或产生无意义缓存条目 */
+    /**
+     * 无任何规则的模板不参与过滤，避免影响规则生效或产生无意义缓存条目。
+     *
+     * 显式声明「沙盒关闭」的应用段例外：它没有规则，但它是全局沙盒对该应用失效的唯一凭证，
+     * 丢掉它等于让 [GLOBAL] 的沙盒重新压回来。
+     */
     private fun isRuleless(template: Template): Boolean =
         template.permittedMediaTypes.isNullOrEmpty() &&
                 template.filterPath.isNullOrEmpty() &&
                 template.readOnlyPaths.isNullOrEmpty() &&
                 template.redirectRules.isNullOrEmpty() &&
                 template.allowPaths.isNullOrEmpty() &&
-                !template.enableSandbox
+                !template.enableSandbox &&
+                template.sandboxExplicit != true
 
     /**
      * 模板缓存查询：命中即一次 CHM 读；未命中时重复计算是安全的（纯函数）。
@@ -613,17 +619,21 @@ class Templates(
 }
 
 /**
- * 全局模板（apply_to_app 含 "*"）的沙盒是否被应用模板显式关闭。
+ * 该模板是否声明了「沙盒关闭」（应用段，非全局模板）。
  *
- * 只有本地模板能作为「显式关闭」的凭证：远程应用模板的 enable_sandbox 是 injector 侧的原始
- * 开关，应用段不写 SANDBOX（继承全局）与显式写 OFF 在广播里都是 false，广播没有「是否显式
- * 声明」的字段，把远程的 false 当成关闭会抹掉 [GLOBAL] SANDBOX 的继承。
+ * injector 应用段的 enable_sandbox 是段内自己的取值：段内没写 SANDBOX 时它同样是 false，
+ * 只是继承 [GLOBAL] 之前的占位。所以远程模板必须看 sandbox_explicit——只有段内真的写了
+ * OFF（explicit=true）才算声明；把继承段的 false 当成关闭会抹掉 [GLOBAL] SANDBOX 的继承。
+ * 本地模板没有这个位，用户从模板页建出来就是显式意图，按关闭处理。
  */
-internal fun List<Template>.sandboxDisabledByExplicitTemplate(): Boolean = any { template ->
-    !template.enableSandbox &&
-            template.source != Template.SOURCE_REMOTE &&
-            template.applyToApp?.contains("*") != true
-}
+internal fun Template.sandboxExplicitlyOff(): Boolean =
+    !enableSandbox &&
+            applyToApp?.contains("*") != true &&
+            (sandboxExplicit == true || source != Template.SOURCE_REMOTE)
+
+/** 全局模板（apply_to_app 含 "*"）的沙盒是否被应用模板显式关闭。 */
+internal fun List<Template>.sandboxDisabledByExplicitTemplate(): Boolean =
+    any { it.sandboxExplicitlyOff() }
 
 /**
  * 沙盒是否对这份模板列表整体生效。
