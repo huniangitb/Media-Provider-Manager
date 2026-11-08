@@ -523,8 +523,13 @@ private fun RemoteTemplateCard(template: Template, globalSandboxOn: Boolean) {
                     tint = MaterialTheme.colorScheme.tertiary,
                 )
 
-                template.applyToApp?.contains("*") != true &&
-                        template.sandboxExplicit != true && globalSandboxOn -> SandboxBadge(
+                template.applyToApp?.contains("*") != true && template.sandboxExplicit == true ->
+                    SandboxBadge(
+                        text = stringResource(R.string.remote_template_sandbox_disabled),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                template.applyToApp?.contains("*") != true && globalSandboxOn -> SandboxBadge(
                     text = stringResource(R.string.remote_template_sandbox_inherited),
                     tint = MaterialTheme.colorScheme.tertiary,
                 )

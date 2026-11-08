@@ -73,6 +73,7 @@ import me.gm.cleaner.plugin.model.SpIdentifiers.TEMPLATE_PREFERENCES
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.Templates
 import me.gm.cleaner.plugin.model.sandboxEffective
+import me.gm.cleaner.plugin.model.sandboxExplicitlyOff
 import me.gm.cleaner.plugin.ui.components.AppIcon
 import me.gm.cleaner.plugin.ui.components.EmptyStateCard
 import me.gm.cleaner.plugin.ui.components.SectionHeader
@@ -135,10 +136,14 @@ fun AppDetailScreen(
     val sandboxExplicit = appTemplates.any { template ->
         template.sandboxExplicit == true && packageName in (template.applyToApp ?: emptyList())
     }
+    // 应用段显式关闭沙盒时全局沙盒对它不生效，这里要明确显示「已关闭」——
+    // 留空会让人分不清是关掉了还是没读到配置
+    val sandboxExplicitOff = appTemplates.any { it.sandboxExplicitlyOff() }
     val sandboxStatusText = when {
-        !sandboxEnabled -> null
-        sandboxExplicit -> stringResource(R.string.app_sandbox_state_explicit)
-        else -> stringResource(R.string.app_sandbox_state_inherited)
+        !sandboxEnabled && sandboxExplicitOff -> stringResource(R.string.app_sandbox_state_disabled)
+        sandboxEnabled && sandboxExplicit -> stringResource(R.string.app_sandbox_state_explicit)
+        sandboxEnabled -> stringResource(R.string.app_sandbox_state_inherited)
+        else -> null
     }
     val injectionNotice = if (injectionDisabled) {
         stringResource(R.string.app_injection_disabled_notice)
