@@ -16,7 +16,9 @@
 
 package me.gm.cleaner.plugin.ui.module.appmanagement
 
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.util.Log
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -26,6 +28,28 @@ import me.gm.cleaner.plugin.ui.module.BinderViewModel
 import java.util.concurrent.atomic.AtomicInteger
 
 class AppListLoader(private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default) {
+
+    private val tag = "MPM/AppListLoader"
+
+    /**
+     * 名称解析失败只影响这一行的显示，不能让整张列表失败：
+     * 逐级回退，最后退回包名，列表其余内容照常可用。
+     */
+    private fun resolveLabel(pm: PackageManager, pi: PackageInfo): String {
+        val ai = pi.applicationInfo ?: return pi.packageName
+        runCatching { pm.getApplicationLabel(ai) }
+            .getOrNull()?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() && it != pi.packageName }
+            ?.let { return it }
+        ai.nonLocalizedLabel?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        runCatching { ai.loadLabel(pm) }
+            .getOrNull()?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() && it != pi.packageName }
+            ?.let { return it }
+        return pi.packageName
+    }
 
     private fun fetchRuleCount(templates: Templates): MutableMap<String, Int> {
         val map = mutableMapOf<String, Int>()
@@ -66,15 +90,22 @@ class AppListLoader(private val defaultDispatcher: CoroutineDispatcher = Dispatc
         val installedPackages = binderViewModel.getInstalledPackages(PackageManager.GET_PERMISSIONS)
         val size = installedPackages.size
         val count = AtomicInteger(0)
-        installedPackages.map { pi ->
+        var unresolvedLabel = 0
+        val models = installedPackages.map { pi ->
             ensureActive()
             l?.onProgress(100 * count.incrementAndGet() / size)
+            val label = runCatching { resolveLabel(pm, pi) }.getOrElse { pi.packageName }
+            if (label == pi.packageName) {
+                unresolvedLabel++
+            }
             AppListModel(
                 pi,
-                pi.applicationInfo?.let { pm.getApplicationLabel(it).toString() } ?: pi.packageName,
+                label,
                 packageNameToRuleCount.getOrDefault(pi.packageName, 0) + globalCount,
             )
         }
+        Log.i(tag, "loaded ${models.size}/$size packages, unresolvedLabel=$unresolvedLabel")
+        models
     }
 
     suspend fun update(old: List<AppListModel>, binderViewModel: BinderViewModel) =

@@ -67,6 +67,7 @@ fun AppListScreen(
     val appsState by viewModel.appsFlow.collectAsStateWithLifecycle(initialValue = null)
     val isSearching by viewModel.isSearchingFlow.collectAsStateWithLifecycle()
     val searchQuery by viewModel.queryTextFlow.collectAsStateWithLifecycle()
+    val listIssue by viewModel.listIssueFlow.collectAsStateWithLifecycle()
     val showRuleCount by RootPreferences.ruleCountFlowable.asFlow().collectAsStateWithLifecycle(
         initialValue = RootPreferences.ruleCountFlowable.value
     )
@@ -139,6 +140,8 @@ fun AppListScreen(
                         state = state,
                         paddingValues = paddingValues,
                         showRuleCount = showRuleCount,
+                        searchQuery = searchQuery,
+                        listIssue = listIssue,
                         pullToRefreshState = pullToRefreshState,
                         onRefresh = { viewModel.refresh() },
                         onAppClick = onAppClick,
@@ -151,6 +154,8 @@ fun AppListScreen(
                     state = state,
                     paddingValues = paddingValues,
                     showRuleCount = showRuleCount,
+                    searchQuery = searchQuery,
+                    listIssue = listIssue,
                     pullToRefreshState = pullToRefreshState,
                     onRefresh = { viewModel.refresh() },
                     onAppClick = onAppClick,
@@ -166,6 +171,8 @@ private fun AppListContent(
     state: AppListState,
     paddingValues: PaddingValues,
     showRuleCount: Boolean,
+    searchQuery: String,
+    listIssue: AppListViewModel.ListIssue,
     pullToRefreshState: androidx.compose.material3.pulltorefresh.PullToRefreshState,
     onRefresh: () -> Unit,
     onAppClick: (packageName: String, label: String) -> Unit,
@@ -189,10 +196,32 @@ private fun AppListContent(
                     .padding(16.dp),
                 contentAlignment = Alignment.Center,
             ) {
+                val filteredOut = searchQuery.isNotBlank()
+                val unavailable = !filteredOut && listIssue != AppListViewModel.ListIssue.None
                 EmptyStateCard(
-                    title = stringResource(R.string.no_apps_found),
-                    subtitle = stringResource(R.string.empty_search_hint),
+                    title = stringResource(
+                        if (unavailable) R.string.app_list_unavailable
+                        else R.string.no_apps_found
+                    ),
+                    subtitle = stringResource(
+                        when {
+                            filteredOut -> R.string.empty_search_hint
+                            listIssue == AppListViewModel.ListIssue.NoBinder ->
+                                R.string.app_list_no_module_hint
+                            unavailable -> R.string.app_list_unavailable_hint
+                            else -> R.string.empty_search_hint
+                        }
+                    ),
                     icon = Icons.Outlined.Web,
+                    action = if (unavailable) {
+                        {
+                            androidx.compose.material3.Button(onClick = onRefresh) {
+                                Text(text = stringResource(R.string.retry))
+                            }
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
         } else {

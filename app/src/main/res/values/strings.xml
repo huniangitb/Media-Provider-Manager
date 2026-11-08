@@ -181,6 +181,9 @@
     <string name="app_sandbox_state_disabled">Sandbox: Off by the app template</string>
     <string name="app_injection_disabled_notice">Injector turned this app OFF, so its rules do not apply.</string>
     <string name="app_system_global_skipped_notice">SKIP_SYSTEM_APPS is on, so global templates do not apply to this system app.</string>
+    <string name="app_list_unavailable">Can\'t load the app list</string>
+    <string name="app_list_unavailable_hint">The list came back empty. Check that the module is active for this app, then retry.</string>
+    <string name="app_list_no_module_hint">Not connected to the module. Activate the module for this app, then retry.</string>
     <string name="empty_search_hint">Try another keyword or refresh the list.</string>
     <string name="delete_template_title">Delete template</string>
     <string name="delete_template_message">Delete template "%1$s"?</string>

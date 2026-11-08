@@ -23,6 +23,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,9 @@ class AppListViewModel(
     val isLoading: Boolean
         get() = _appsFlow.value is AppListState.Loading
     private val _appsFlow = MutableStateFlow<AppListState>(AppListState.Loading(0))
+
+    private val _listIssueFlow = MutableStateFlow(ListIssue.None)
+    val listIssueFlow: StateFlow<ListIssue> = _listIssueFlow.asStateFlow()
 
     private val isHideSystemAppFlow = RootPreferences.isHideSystemAppFlowable.asFlow()
     private val sortByFlow = RootPreferences.sortByFlowable.asFlow()
@@ -128,15 +132,59 @@ class AppListViewModel(
         }
     ) {
         viewModelScope.launch {
+            val previous = currentVisibleList().orEmpty()
             _appsFlow.value = AppListState.Loading(0, currentVisibleList())
-            while (!withContext(Dispatchers.IO) { binderViewModel.pingBinder() }) {
-                kotlinx.coroutines.delay(500)
+            if (!awaitBinder()) {
+                _listIssueFlow.value = ListIssue.NoBinder
+                _appsFlow.value = AppListState.Done(previous)
+                return@launch
             }
-            val list = AppListLoader().load(
-                binderViewModel, getApplication<Application>().packageManager, l
-            )
-            _appsFlow.value = AppListState.Done(list)
+            val pm = getApplication<Application>().packageManager
+            var list = fetch(pm, l)
+            if (list.isNullOrEmpty()) {
+                // 列表为空可能来自上一次失效的连接：重连后再取一次，别把空结果当成没有应用
+                withContext(Dispatchers.IO) { binderViewModel.refreshBinder() }
+                if (awaitBinder()) {
+                    list = fetch(pm, l)
+                }
+            }
+            when {
+                list == null -> {
+                    _listIssueFlow.value = ListIssue.LoadFailed
+                    _appsFlow.value = AppListState.Done(previous)
+                }
+                list.isEmpty() -> {
+                    _listIssueFlow.value = ListIssue.EmptyResult
+                    _appsFlow.value = AppListState.Done(previous)
+                }
+                else -> {
+                    _listIssueFlow.value = ListIssue.None
+                    _appsFlow.value = AppListState.Done(list)
+                }
+            }
         }
+    }
+
+    private suspend fun fetch(
+        pm: android.content.pm.PackageManager,
+        l: AppListLoader.ProgressListener?,
+    ): List<AppListModel>? = runCatching {
+        AppListLoader().load(binderViewModel, pm, l)
+    }.onFailure {
+        android.util.Log.w("MPM/AppListViewModel", "load failed", it)
+    }.getOrNull()
+
+    /**
+     * 等模块的 binder 就绪。模块未激活时不该无限转圈——超时后由界面给出提示与重试入口。
+     */
+    private suspend fun awaitBinder(): Boolean {
+        repeat(BINDER_WAIT_ATTEMPTS) {
+            if (withContext(Dispatchers.IO) { binderViewModel.pingBinder() }) {
+                return true
+            }
+            delay(BINDER_RETRY_DELAY_MS)
+        }
+        return withContext(Dispatchers.IO) { binderViewModel.pingBinder() }
     }
 
     /**
@@ -147,20 +195,29 @@ class AppListViewModel(
     fun refresh() {
         viewModelScope.launch {
             _appsFlow.value = AppListState.Loading(0, currentVisibleList())
-            withContext(Dispatchers.IO) { binderViewModel.reloadFromDisk() }
+            withContext(Dispatchers.IO) {
+                // 主动刷新一律重连并重读磁盘，不使用可能已失效的连接与缓存
+                binderViewModel.refreshBinder()
+                binderViewModel.reloadFromDisk()
+            }
             load()
         }
     }
 
     fun update() {
         viewModelScope.launch {
-            if (!isLoading) {
-                val list = AppListLoader().update(
-                    (_appsFlow.value as AppListState.Done).list, binderViewModel
-                )
-                _appsFlow.value = AppListState.Loading(0, currentVisibleList())
-                _appsFlow.value = AppListState.Done(list)
+            if (isLoading) {
+                return@launch
             }
+            val current = (_appsFlow.value as? AppListState.Done)?.list.orEmpty()
+            if (current.isEmpty() || current.none { it.label != it.packageInfo.packageName }) {
+                // 规则数可以只重算，名称不行：列表为空或名称整体退化成包名时必须重取并重建映射
+                load()
+                return@launch
+            }
+            val list = AppListLoader().update(current, binderViewModel)
+            _appsFlow.value = AppListState.Loading(0, currentVisibleList())
+            _appsFlow.value = AppListState.Done(list)
         }
     }
 
@@ -168,7 +225,24 @@ class AppListViewModel(
         load()
     }
 
+    enum class ListIssue {
+        /** 列表已取到，或失败原因与展示无关。 */
+        None,
+
+        /** 模块的 binder 一直没就绪。 */
+        NoBinder,
+
+        /** 取列表期间抛错。 */
+        LoadFailed,
+
+        /** 调用成功但返回空列表。 */
+        EmptyResult,
+    }
+
     companion object {
+        private const val BINDER_WAIT_ATTEMPTS = 20
+        private const val BINDER_RETRY_DELAY_MS = 500L
+
         fun provideFactory(
             application: Application, binderViewModel: BinderViewModel
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
