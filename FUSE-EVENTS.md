@@ -1,8 +1,8 @@
 # FUSE 事件联动 —— 跨项目接口约定（Fuse-Proxy ⇄ Media-Provider-Manager）
 
-> 状态：**接口冻结 v5**（2026-11-01；四条通道语义 + 双向红线齐备）。实现进度：Fuse-Proxy P1 已落地（daemon 侧 `nsp_fs_events`/`nsp_fs_query`）；MPM 侧 **P2a/P2b/P3 已实现并真机验证**，P4 待做。
+> 状态：**接口冻结 v6**（2026-11-14；五条通道语义 + 双向红线齐备）。实现进度：Fuse-Proxy P1 已落地（daemon 侧 `nsp_fs_events`/`nsp_fs_query`）；MPM 侧 **P2a/P2b/P3 已实现并真机验证**，P4 待做。
 > 关联：config-broadcast.md（injector 配置广播，已接通；**只承载低频控制面**）
-> 变更：v4 → v5 补两项（`write_denied` 带 `spath`；QUERY 请求入参改为**绝对 `spath`**，消除多用户/工作资料歧义）；v3 → v4 并入 MPM 复核的四项缺口（`uid` 语义、`busy`、`src_spath`、SEQPACKET 细节）；v2 → v3 采纳了 `spath`/`vol` 字段、SEQPACKET 查询通道、线程红线、里程碑拆分（P2a/P2b）、`reason` 枚举、`exists` 缓存 TTL、RO 优先于 REDIRECT。
+> 变更：v5 → v6 补三项（新增事件类型 `media_refresh`——FUSE 侧主动要求补扫；QUERY 响应加 `scope`/`rule` 归因，`rule=allow` 时对端不得用本地规则覆盖；层内次序明确为 `ALLOW > HIDE`，作用域次序不变）；v4 → v5 补两项（`write_denied` 带 `spath`；QUERY 请求入参改为**绝对 `spath`**，消除多用户/工作资料歧义）；v3 → v4 并入 MPM 复核的四项缺口（`uid` 语义、`busy`、`src_spath`、SEQPACKET 细节）；v2 → v3 采纳了 `spath`/`vol` 字段、SEQPACKET 查询通道、线程红线、里程碑拆分（P2a/P2b）、`reason` 枚举、`exists` 缓存 TTL、RO 优先于 REDIRECT。
 
 ---
 
@@ -49,7 +49,7 @@ Android 原生 /storage/emulated 由 MediaProvider 自己当 FUSE 服务端（fu
 | v | 协议版本 1 |
 | seq | 服务端单调递增（消费端据跳变判丢帧） |
 | vol | 卷标识：external_primary / <XXXX-XXXX>（多用户与外置卷必需） |
-| type | write_done / write_denied / ping |
+| type | write_done / write_denied / media_refresh / ping |
 | op | create / mkdir / rename / close_write |
 | vpath | 应用看到的路径（相对 /storage/emulated/<user>） |
 | **spath** | **存储视图路径（/storage/emulated/<user>/...）——喂扫描的唯一正确路径域** |
@@ -57,7 +57,10 @@ Android 原生 /storage/emulated 由 MediaProvider 自己当 FUSE 服务端（fu
 | errno | 仅 write_denied：EROFS / ENOENT / EPERM / EACCES |
 | _（write_denied 的 spath）_ | 仍然给出：**本应落到的存储视图路径**（写被拒时文件不存在，但 MPM 要用它把「保存被拒」提示定位到目录） |
 | dropped | 仅 ping：自上次心跳以来因队列满丢弃的事件数 |
+| reason | 仅 media_refresh：`redirect_write`（写落点被 REDIRECT/沙盒改写）/ `ftp_upload`（后端模块上传收尾完成） |
+| media | 仅 media_refresh：`image` / `audio` / `video`（按落点扩展名判定；非媒体扩展名**整条不发**） |
 
+**`media_refresh`（v6）：由 FUSE 侧主动要求「补一次扫描」**，语义与 `write_done` 不同——后者只说「有人写过这个路径」，前者说「这个落点现在需要立刻进媒体库」。因此它**不带 `op`**，带 `reason` 与 `media`，三域路径同义（`spath` 才是喂扫描的路径域，`rpath` 仅诊断）。两处触发：写操作落点被改写（落点 ≠ 默认真实路径）时在 `write_done` 之后追发一条；后端（FTP）写意图句柄的 FLUSH/FSYNC 收尾成功后发一条（后端内容不产生本地 `write` 事件，没有别的时机）。订阅需在 `filter.types` 里显式列 `media_refresh`——不列就只收旧两类（新类型不会让旧订阅者出错），列了空过滤（`types` 为空）仍按「全收」处理。合并键是「类型 + 路径」：同一路径的 `write_done` 与 `media_refresh` 是两条，不互相覆盖。
 **生产端承诺（可测）**：默认 OFF（[GLOBAL] FUSE_EVENTS ON）；无订阅者零开销（一次 atomic 读即返回）；IO 路径绝不阻塞（有界环形队列 4096，独立线程 drain，满则丢最旧并累加 dropped）；200ms 内同 vpath 合并为最后一条（rename 的 src/dst 各成条）；不持久化，重启后 seq 归零由 ping 重新对齐。**事件线程与 QUERY 线程分离**（事件可丢、查询不可丢）。
 
 ---
@@ -71,7 +74,7 @@ Android 原生 /storage/emulated 由 MediaProvider 自己当 FUSE 服务端（fu
 - 请求：{"cmd":"QUERY","v":1,"spath":"/storage/emulated/0/Pictures/a.jpg","uid":10337,"seq":7}
   **入参用绝对 `spath`（存储视图），不用相对 `vpath`**：MPM 从 `scan_file` 拿到的本来就是绝对路径；相对路径需要额外的 `user`/`vol` 上下文才能定位用户，工作资料（如 `/storage/emulated/10/...`）下极易解析到错用户。相对 `vpath` 只用于事件（daemon 已知道写入方上下文）。
   **uid 是发起应用（scan_file 的调用方）的 uid**：优先取 MediaProvider 的 mCallingIdentity.getUid()，取不到退 Binder.getCallingUid()（FUSE 线程上为自己的 uid，必须用 isFuseThread 挡住）。daemon 侧 SO_PEERCRED 只用于白名单校验，通过后**信任请求里的 uid**。
-- 响应：{"v":1,"seq":7,"ok":1,"exists":1,"denied":0,"reason":"redirect","spath":"/storage/emulated/0/DCIM/a.jpg","rpath":"/data/media/0/DCIM/a.jpg","vol":"external_primary"}
+- 响应：{"v":1,"seq":7,"ok":1,"exists":1,"denied":0,"reason":"redirect","scope":"app","rule":"redirect","spath":"/storage/emulated/0/DCIM/a.jpg","rpath":"/data/media/0/DCIM/a.jpg","vol":"external_primary"}
 
 | 响应组合 | 含义 | MPM 动作 |
 |---|---|---|
@@ -84,6 +87,15 @@ Android 原生 /storage/emulated 由 MediaProvider 自己当 FUSE 服务端（fu
 | 超时/无回复/socket 错 | 通道不可用 | 本地规则降级 + 存在性检查，并计入熔断 |
 
 reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol 与事件同名同义。
+
+**`scope`/`rule`（v6）：这条结论由谁裁决**。`reason` 说「表现成什么」，这两个字段说「是谁让它这样」，二者互补：`ALLOW` 与 `REDIRECT` 在 `is_redirect`/`reason` 上都表现为落点改写，只有 `rule` 能把「放行到自身真实路径」与「改写到别处」分开。
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| scope | app / cat / global / none | 给出结论的规则作用域；`none` = 无规则命中（直通）、沙盒、跨应用隔离、内建隐藏等无作用域声明的情形 |
+| rule | allow / hide / ro / redirect / sandbox / isolation / none | 规则类别。`allow` = 用户点名放行（落点就是自身真实路径，`spath` 与请求同路径）；`isolation` = 跨应用隔离（默认边界，不是用户规则） |
+
+**`rule=allow` 的消费口径（本版新增的硬约定）**：daemon 已明确放行这条路径时，MPM **不得**再用本地模板的 HIDE/RO 规则覆盖它——这正是「规则真值以 FUSE 侧为主」在跨进程上的落点，也是配置不同步窗口里唯一的正确取向（本地模板可能陈旧，daemon 的是即时真值）。旧 daemon 的响应里没有这两个字段，解析为空串，按未知处理时**维持原判定顺序**（不得因此放行）。
 
 **rename 的旧行清理**：事件带 src_vpath/src_spath；MPM 对 op=rename **扫目标父目录**（目录扫描会清掉该目录下失效行），否则旧路径留成幽灵条目/裂图。
 
@@ -102,6 +114,8 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 | R3 | 禁止在 FUSE 线程调用（chain.isFuseThread 探测） | 与 daemon 互等自锁 |
 | R4 | 不持有内部缓存锁时发起 QUERY | 超时路径放大锁持有时间 |
 | R5 | 不在 provider 构造/attachInfo 早期调用 | 启动期崩溃、exists 无意义 |
+| R6 | 收到 `rule=allow` 时**不得**用本地模板规则改写；旧 daemon 无该字段时维持原判定顺序 | 陈旧模板把已放行的路径改写到别处，文件在应用侧「消失」 |
+| R7 | `media_refresh` 走**即时**投递，不排队等去抖窗口（同一路径仍可合并） | 落盘后补扫延迟到「下一次窗口」，「快速更新」名存实亡 |
 
 **Fuse-Proxy 侧**
 
@@ -111,6 +125,7 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 | F2 | QUERY 与事件走不同线程/不同队列；事件可丢、查询排队不可无限增长——**队列满回 busy=1，不得复用 ok=0** |
 | F3 | 事件发布绝不阻塞 IO 路径；无订阅者零开销 |
 | F4 | 不改写、不缓存 MediaProvider 语义（只答「这条路径是什么、在不在、能不能看」） |
+| F5 | `media_refresh` 只表达「需要补扫」，**不**代替 MediaProvider 的鉴权/索引；非媒体扩展名不发；无活订阅者不入队 | 变成事实上的旁路扫描入口 |
 
 **hook 落点（MPM）**：捕获层 hook MediaProvider.call(String,String,Bundle) 拿原始 vpath 与 callingPkg；**改写放在更内层的扫描入口**（scanFile(File)/scanFileInternal），即权限与归属校验之后——否则可能被 _owner_package_name/verifyCallingPackage 拒（设备实测确认后再决定是否退化为单层）。
 
@@ -126,6 +141,9 @@ reason **枚举化**：none | redirect | ro | hide | isolation | sandbox。vol �
 4. 10k 写风暴：IO 不阻塞、内存有界、ping.dropped 正确；
 5. QUERY p99 <300µs；ok/exists/denied/reason 五类响应与 daemon 实际行为逐条一致；exists 缓存 TTL 与 write_done 失效可复现（写完立刻查必须 exists=1）；
 6. ok=0（无规则/不认识）与 denied=1 不得混淆。
+7. 同一作用域内 `ALLOW` 与 `HIDE` 命中同一路径 → 放行生效（`test_rules.py` 3a/3b 端到端 + `同层次序` 四例）；仅写 `HIDE` 时照旧隐藏。
+8. `media_refresh`：改写落点的写 → `write_done` 后紧跟一条 `media_refresh{reason=redirect_write,media=image}`；非媒体扩展名整条不发；`filter.types` 不含它时收不到。
+9. QUERY 响应的 `scope`/`rule` 与 daemon 实际裁决逐条一致（`test_fw_events.py` 153 项含 allow/hide/ro/redirect/sandbox/isolation 六档归因）。
 
 **联动后真机**
 

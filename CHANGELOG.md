@@ -61,6 +61,12 @@
 - 补扫线程的 QUERY 超时放宽到 10ms（`SCAN_QUERY_TIMEOUT_MS`，`ScanQueryClient.query(spath, uid, timeoutMs)` 新增参数）：2ms 是给 MediaProvider binder 线程的红线，补扫线程首次查询含建连（~1ms），按 2ms 判会周期性把「能翻译」误判成「问不到」，重定向文件被扫了虚拟路径、相册里看不到。
 - 真机验收（OPD2404 / Android 16，`FUSE-EVENTS.md` §6 六条）：REDIRECT 单行入库 ✅；rename 无幽灵行 ✅；开关关闭后不再登记订阅、写文件无补扫日志，20 次 query 的 MediaProvider CPU 与开启时同为 6 ticks ✅；kill daemon 后进程不崩溃、自动重连 ✅；短暂冻结 daemon 触发熔断，日志 `channel unavailable (timeout) 5x`，设置页显示「已降级（20 秒）」、冷却后恢复「可用」✅；RO 条目按「写入被拒 + 无幽灵行」验收；工作资料条目因本机只有 user 0 记 N/A。
 - 单测 159→160 项（`ScanDebouncerTest` 新增「parent scan intent wins when the same path is queued twice」）。
+### 裁决让位与媒体刷新（FUSE 联动 v6）
+
+- QUERY 响应新增 `scope`/`rule` 归因字段（`FuseQueryResult.scope/rule`）：`rule=allow` 表示 daemon 已点名放行，`ScanTranslation.decideWithQuery` 直接返回「不改写」，不再被本地模板的 HIDE/RO 规则盖掉——陈旧模板把已放行路径改写到别处，会让文件在应用侧「消失」。旧 daemon 的响应里没有这两个字段，解析为空串，判定顺序与原来完全一致（不因缺字段放行）。
+- 事件新增 `media_refresh`（`FuseEvent.TYPE_MEDIA_REFRESH`，带 `reason`/`media`）：daemon 主动要求补扫时按 **urgent** 投递——不排队等 `debounceMs`，也不受 `maxDelayMs` 约束（同一路径仍合并），落盘后立刻扫。订阅帧的 `filter.types` 同步补上该类型。
+- `ScanDebouncer.Request` 新增 `urgent`：urgent 请求把 deadline 置为当前时刻；与普通请求合并时取逻辑或，并保留 `scanParent` 意图。
+- 单测 218→226 项（`ScanTranslationQueryTest` 3、`ScanDebouncerTest` 3、`FuseEventTest` 2）。
 
 ### 用量记录
 
