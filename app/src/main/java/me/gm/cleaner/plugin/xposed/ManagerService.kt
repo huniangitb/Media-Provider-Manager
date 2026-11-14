@@ -69,6 +69,9 @@ class ManagerService : IManagerService.Stub() {
 
     // 远程配置 —— 只读，优先级最低
     private var remoteSp: JsonFileSpImpl? = null
+
+    /** 远程模板快照的唯一持有者：拉取、推送、磁盘重读都经由它提交 */
+    private var remoteConfigStore: RemoteConfigStore? = null
     private var remoteConfigFetcher: RemoteConfigFetcher? = null
     private var configSubscriptionManager: ConfigSubscriptionManager? = null
 
@@ -269,6 +272,8 @@ class ManagerService : IManagerService.Stub() {
         // 停止订阅
         configSubscriptionManager?.stop()
 
+        remoteConfigStore?.onSnapshotChanged = null
+
         // Clear observers
         observers.kill()
     }
@@ -283,30 +288,32 @@ class ManagerService : IManagerService.Stub() {
         RemoteConfigLogBuffer.log("=== initRemoteConfig ===")
         val remoteFile = File(context.filesDir, "rule_remote")
         RemoteConfigLogBuffer.log("Remote config file: ${remoteFile.absolutePath}")
-        remoteSp = RemoteTemplatesFileSp(remoteFile).also { sp ->
+        val sp = RemoteTemplatesFileSp(remoteFile).also { sp ->
             sp.read()
             RemoteConfigLogBuffer.log("remoteSp initialized, size=${sp.file.length()}")
         }
-        val fetcher = RemoteConfigFetcher(remoteFile, remoteSp!!).also {
-            it.restoreFromFile()
-        }
-        remoteConfigFetcher = fetcher
+        remoteSp = sp
 
-        RemoteConfigLogBuffer.log("RemoteConfig initialized, cached templates: ${fetcher.cachedTemplates.size}")
+        val store = RemoteConfigStore(RemoteTemplatesStorage(sp))
+        remoteConfigStore = store
+        // 冷启动把模板与 STATIC 开关一起装回来，不用等第一次 STATIC 才补齐
+        store.restoreFromDisk()
+        RemoteConfigLogBuffer.log(
+            "Remote snapshot restored: v=${store.version}, templates=${store.templates.size}, " +
+                "switchesKnown=${store.switches != null}, skipSystemApps=${store.skipSystemApps}"
+        )
 
-        // 后台重试 / 缓存恢复 / 损坏清理都会改动 cachedTemplates，
-        // 统一回调重建 hook 侧模板，避免「UI 显示新规则、hook 仍用旧规则」
-        fetcher.onTemplatesChanged = { refreshTemplates() }
+        // 拉取、推送、磁盘重读都只经由 store 替换快照，替换后统一从这里重建 hook 侧模板，
+        // 避免「UI 显示新规则、hook 仍用旧规则」
+        store.onSnapshotChanged = { refreshTemplates() }
+
+        remoteConfigFetcher = RemoteConfigFetcher(store)
 
         // 初始合并：让 hookers 能看到已缓存的远程模板（包含空清空场景）
         refreshTemplates()
 
         // 创建订阅管理器；是否自动启动由用户设置 remote_auto_sync 决定（默认关闭）
-        configSubscriptionManager = ConfigSubscriptionManager(remoteFile) {
-            remoteSp?.invalidateCache()
-            // 订阅更新时同步远程模板到 ruleSp.templates，供 hookers 使用
-            refreshTemplates()
-        }
+        configSubscriptionManager = ConfigSubscriptionManager(store)
         if (remoteAutoSyncEnabled()) {
             RemoteConfigLogBuffer.log("Auto sync enabled, starting subscription")
             configSubscriptionManager?.start()
@@ -354,15 +361,11 @@ class ManagerService : IManagerService.Stub() {
      * 重建（而不是 clearCache）可以保证正在执行的拦截拿到的是同一份快照。
      */
     private fun refreshTemplates() {
-        val remoteValues = if (configSubscriptionManager?.isSubscribed == true) {
-            ConfigSubscriptionManager.cachedTemplates
-        } else {
-            remoteConfigFetcher?.cachedTemplates ?: ConfigSubscriptionManager.cachedTemplates
-        }
+        val store = remoteConfigStore
         ruleSp.templates = Templates(
             ruleSp.read(),
-            remoteValues = remoteValues,
-            skipSystemApps = RemoteConfigFetcher.skipSystemApps,
+            remoteValues = store?.templates ?: emptyList(),
+            skipSystemApps = store?.skipSystemApps ?: false,
             systemAppLookup = ::isSystemPackage,
             // 只保留本用户的段（工作资料/应用分身同名包各一段）；用户号未知时不裁剪
             processUserId = if (appUid >= 0) appUid / PER_USER_UID_RANGE else null,
@@ -609,9 +612,15 @@ class ManagerService : IManagerService.Stub() {
         return ruleSp.read()
     }
 
+    /**
+     * 远程模板数组原文。
+     *
+     * 返回的是快照里的模板数组，不是文件原文 —— rule_remote 存的是带版本信息的文档，
+     * 调用方按模板数组解析。
+     */
     override fun readRemoteSp(): String? {
         enforceCallerPermission()
-        return remoteSp?.read()
+        return remoteConfigStore?.content
     }
 
     override fun writeRemoteSp(what: String) {
@@ -635,15 +644,15 @@ class ManagerService : IManagerService.Stub() {
             configSubscriptionManager?.stop()
         }
 
-        RemoteConfigLogBuffer.log("Cached before pull: ${fetcher.cachedTemplates.size} templates, " +
-                "lastPull=${fetcher.lastPullTimestamp}, error=${fetcher.lastError}")
+        val store = remoteConfigStore
+        RemoteConfigLogBuffer.log("Snapshot before pull: ${store?.templates?.size ?: 0} templates, " +
+                "v=${store?.version ?: 0}, error=${fetcher.lastError}")
         val success = fetcher.pull()
         if (success) {
-            // 拉取成功后重建合并视图（fetcher 回调也会触发一次，这里保证手动路径一定刷新）
+            // 拉取成功后重建合并视图（store 回调也会触发一次，这里保证手动路径一定刷新）
             RemoteConfigLogBuffer.log("Pull succeeded, refreshing merged templates")
-            remoteSp?.invalidateCache()
             refreshTemplates()
-            RemoteConfigLogBuffer.log("Merged config will include ${fetcher.cachedTemplates.size} remote templates")
+            RemoteConfigLogBuffer.log("Merged config will include ${store?.templates?.size ?: 0} remote templates")
         } else {
             RemoteConfigLogBuffer.log("Pull failed, retry scheduled automatically")
         }
@@ -684,20 +693,17 @@ class ManagerService : IManagerService.Stub() {
         systemAppCache.clear()
         RemoteConfigLogBuffer.log("Local templates reloaded: ${ruleSp.templates.values.size}")
 
-        val fetcher = remoteConfigFetcher
-        if (fetcher == null) {
-            RemoteConfigLogBuffer.log("ERROR: remoteConfigFetcher not initialized")
+        val store = remoteConfigStore
+        if (store == null) {
+            RemoteConfigLogBuffer.log("ERROR: remoteConfigStore not initialized")
             refreshTemplates()
             return false
         }
 
-        val loadedFromFile = fetcher.reloadFromFile()
-        if (!loadedFromFile) {
-            ConfigSubscriptionManager.clearCachedTemplates()
-        }
+        val loadedFromFile = store.reloadFromDisk()
         refreshTemplates()
         RemoteConfigLogBuffer.log(
-            "Reloaded from cache: $loadedFromFile, subscription snapshot cleared: ${!loadedFromFile}"
+            "Reloaded from cache: $loadedFromFile, version=${store.version}, templates=${store.templates.size}"
         )
 
         if (remoteAutoSyncEnabled()) {
@@ -709,21 +715,22 @@ class ManagerService : IManagerService.Stub() {
 
     override fun getRemoteConfigStatus(): String? {
         enforceCallerPermission()
-        val fetcher = remoteConfigFetcher ?: return """{"lastPull":0,"error":"not initialized","templateCount":0}"""
+        val store = remoteConfigStore
+            ?: return """{"lastPull":0,"error":"not initialized","templateCount":0}"""
+        val fetcher = remoteConfigFetcher
         val subscribed = configSubscriptionManager?.isSubscribed == true
         val status = JSONObject().apply {
-            put("lastPull", if (subscribed) ConfigSubscriptionManager.lastPullTimestamp
-                           else fetcher.lastPullTimestamp)
-            put("error", if (subscribed) ConfigSubscriptionManager.lastError
-                         else fetcher.lastError ?: JSONObject.NULL)
-            put("templateCount", if (subscribed) ConfigSubscriptionManager.cachedTemplates.size
-                                 else fetcher.cachedTemplates.size)
+            put("lastPull", store.version)
+            put("error", fetcher?.lastError ?: ConfigSubscriptionManager.lastError ?: JSONObject.NULL)
+            put("templateCount", store.templates.size)
             put("logCount", RemoteConfigLogBuffer.size())
-            put("isRetrying", fetcher.isRetrying)
+            put("isRetrying", fetcher?.isRetrying ?: false)
             put("isSubscribed", subscribed)
             put("subscribeStatus", ConfigSubscriptionManager.subscribeStatus)
             put("autoSync", remoteAutoSyncEnabled())
-            put("skipSystemApps", RemoteConfigFetcher.skipSystemApps)
+            put("skipSystemApps", store.skipSystemApps)
+            // 开关值是否已知：冷启动恢复出来的快照带上一轮读到的 STATIC 开关
+            put("switchesKnown", store.switches != null)
             put("followGlobalInject", RemoteConfigFetcher.followGlobalInject)
             put("lastStartError", ConfigSubscriptionManager.lastStartError ?: JSONObject.NULL)
         }
@@ -855,13 +862,25 @@ class ManagerService : IManagerService.Stub() {
 /**
  * 远程配置缓存文件（rule_remote）。
  *
- * 文件内容是模板 JSON **数组**（形如 [{...}, {...}]），而 [JsonFileSpImpl] 默认用
- * JSONObject(what) 校验，写入数组必抛 JSONException —— 结果是远程配置既落不了盘、
- * 也无法在损坏时清空。这里改成按数组校验，并允许写入空内容（清空缓存）。
+ * 文件内容是 [RemoteConfigSnapshot] 的版本化文档（形如 {"schema":1,"content":{...}}）；
+ * 早期版本往里直接写模板数组，遇到这种文件仍要能读，清空缓存也要能写空内容。
  */
 private class RemoteTemplatesFileSp(src: File) : JsonFileSpImpl(src) {
     override fun validateContent(what: String) {
         if (what.isBlank()) return
-        JSONArray(what)
+        if (what.trimStart().startsWith("[")) JSONArray(what) else JSONObject(what)
+    }
+}
+
+/** [RemoteConfigStorage] 的持久化实现：整体替换文件内容，读取走 [JsonFileSpImpl] 的内容缓存 */
+private class RemoteTemplatesStorage(private val sp: JsonFileSpImpl) : RemoteConfigStorage {
+    override fun read(): String? = sp.read()
+
+    override fun write(content: String) {
+        sp.write(content)
+    }
+
+    override fun invalidate() {
+        sp.invalidateCache()
     }
 }

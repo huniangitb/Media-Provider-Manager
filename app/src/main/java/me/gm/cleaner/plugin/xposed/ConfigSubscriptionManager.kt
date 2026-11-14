@@ -16,7 +16,6 @@
 
 package me.gm.cleaner.plugin.xposed
 
-import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.TemplateCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,16 +27,14 @@ import kotlinx.coroutines.launch
 /**
  * 配置变更订阅管理器。
  *
- * 启动后通过 JNI 与 injector 建立长连接，每次收到配置推送时：
- * 1. 解析并转换 JSON（C 层已完成 hide_paths→filter_path 和字段剥离）
- * 2. 写入本地缓存文件
- * 3. 回调 [onConfigUpdated] 通知上层刷新
+ * 启动后通过 JNI 与 injector 建立长连接，每次收到配置推送时把内容交给
+ * [RemoteConfigStore.offer]：由它比较版本、决定是否替换内存与磁盘快照，
+ * 并在替换后统一通知上层刷新。推送与拉取因此不会各自写一半、互相覆盖。
  *
  * 订阅活跃时（[isSubscribed]==true）禁用手动拉取。
  */
-class ConfigSubscriptionManager(
-    private val remoteFile: java.io.File,
-    private val onConfigUpdated: () -> Unit,
+internal class ConfigSubscriptionManager(
+    private val store: RemoteConfigStore,
 ) {
     @Volatile
     var isSubscribed: Boolean = false
@@ -70,31 +67,33 @@ class ConfigSubscriptionManager(
                 try {
                     NativeConfigBridge.nativeSubscribeConfig(object : OnConfigUpdateListener {
                         override fun onConfigUpdate(json: String) {
+                            val receivedAt = System.currentTimeMillis()
                             try {
                                 subscribeStatus = "active"
                                 RemoteConfigLogBuffer.log("Subscribe received: $json")
                                 // 推送载荷与 GET 一样不带全局开关，按 STATIC 的当前值补齐
                                 val switches = RemoteConfigFetcher.fetchGlobalSwitches()
-                                RemoteConfigFetcher.rememberGlobalSwitches(switches)
                                 // 本地关掉「同步全局注入」时保留推送里的原值
                                 val injectOverride =
                                     if (RemoteConfigFetcher.followGlobalInject) switches?.globalInject else null
                                 val body = TemplateCompat.applyGlobalInject(json, injectOverride)
-                                val parsed = TemplateCompat.parse(body)
-                                RemoteConfigLogBuffer.log("Subscribe parsed ${parsed.size} templates")
+                                when (store.offer(
+                                    RemoteConfigStore.SOURCE_PUSH, body, switches, receivedAt
+                                )) {
+                                    RemoteConfigStore.Result.ACCEPTED -> {
+                                        lastError = null
+                                        isSubscribed = true
+                                        RemoteConfigLogBuffer.log("=== Subscribe update processed ===")
+                                    }
 
-                                remoteFile.parentFile?.mkdirs()
-                                remoteFile.writeText(body)
-                                RemoteConfigLogBuffer.log("Subscribe cache written: ${remoteFile.length()} bytes")
+                                    RemoteConfigStore.Result.STALE ->
+                                        RemoteConfigLogBuffer.log("Subscribe payload older than snapshot, ignored")
 
-                                cachedContent = body
-                                cachedTemplates = parsed
-                                lastPullTimestamp = System.currentTimeMillis()
-                                lastError = null
-                                isSubscribed = true
-
-                                RemoteConfigLogBuffer.log("=== Subscribe update processed ===")
-                                onConfigUpdated()
+                                    RemoteConfigStore.Result.REJECTED -> {
+                                        lastError = "Subscribe parse rejected"
+                                        RemoteConfigLogBuffer.log("Subscribe payload rejected")
+                                    }
+                                }
                             } catch (e: Exception) {
                                 RemoteConfigLogBuffer.log("Subscribe parse error: ${e.message}")
                                 lastError = "Subscribe parse: ${e.message}"
@@ -152,15 +151,7 @@ class ConfigSubscriptionManager(
     }
 
     companion object {
-        @Volatile
-        var cachedContent: String? = null
-            private set
-        @Volatile
-        var cachedTemplates: List<Template> = emptyList()
-            private set
-        @Volatile
-        var lastPullTimestamp: Long = 0L
-            private set
+        /** 推送通道上的错误（连接断开、解析被拒）；模板内容本身由 [RemoteConfigStore] 持有 */
         @Volatile
         var lastError: String? = null
             private set
@@ -170,17 +161,5 @@ class ConfigSubscriptionManager(
         var subscribeStatus: String = "idle"  // idle | starting | active | failed
         @Volatile
         var subscribeGen: Int = 0            // 代数计数器，防旧协程覆盖新订阅状态
-
-        /**
-         * 清空订阅侧缓存的模板。
-         *
-         * 订阅活跃时 refreshTemplates() 优先读这里的快照，缓存文件被删除或清空后
-         * 两边必须一起清，否则界面与 hook 仍会拿到已不存在的远程配置。
-         */
-        fun clearCachedTemplates() {
-            cachedContent = null
-            cachedTemplates = emptyList()
-            lastError = null
-        }
     }
 }
