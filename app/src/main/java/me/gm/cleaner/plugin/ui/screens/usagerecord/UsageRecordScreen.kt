@@ -74,6 +74,7 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.gm.cleaner.plugin.R
@@ -127,13 +128,20 @@ fun UsageRecordScreen(
     }
 
     LaunchedEffect(viewModel, binderViewModel, observer) {
-        while (!withContext(Dispatchers.IO) { binderViewModel.pingBinder() }) {
-            kotlinx.coroutines.delay(500)
+        // 观察者登记挂在服务端连接上：模块重启、服务重建后旧登记随旧进程一起消失，
+        // 新服务实例上没有它。所以每次连接换代都重新等就绪并登记一次，
+        // 页面停留期间跨过换代也能继续收到变更通知。
+        launch {
+            binderViewModel.connectionGeneration.collect {
+                while (!withContext(Dispatchers.IO) { binderViewModel.pingBinder() }) {
+                    kotlinx.coroutines.delay(500)
+                }
+                withContext(Dispatchers.IO) {
+                    binderViewModel.registerMediaChangeObserver(observer)
+                }
+                viewModel.reload()
+            }
         }
-        withContext(Dispatchers.IO) {
-            binderViewModel.registerMediaChangeObserver(observer)
-        }
-        viewModel.reload()
         // 进入页面时 reload 已经取过一次存储状态；停留期间再定时补一次，
         // 因为维护任务在后台回收旧库时状态（maintenance/reader_busy…）会变化。
         launch {

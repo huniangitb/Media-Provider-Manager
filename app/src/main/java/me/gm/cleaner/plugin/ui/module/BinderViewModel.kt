@@ -37,6 +37,7 @@ import me.gm.cleaner.plugin.model.SpIdentifiers.ROOT_PREFERENCES
 import me.gm.cleaner.plugin.model.SpIdentifiers.TEMPLATE_PREFERENCES
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -52,7 +53,29 @@ class BinderViewModel @Inject constructor(
     // Mutable state to allow refresh after module activation
     private var _binder: IBinder? = null
     private var binderQueried = false
-    
+
+    private val connectionTracker = ConnectionGeneration()
+
+    /**
+     * 连接代际：每拿到一个新的远程连接、或已知连接失效时自增。
+     *
+     * 服务端按连接登记观察者，模块重启或服务重建后新的服务实例上没有旧登记。
+     * 界面按这个值决定要不要重新登记，而不是假设登记能跨连接存活。
+     */
+    val connectionGeneration: StateFlow<Long> = connectionTracker.generation
+
+    /** 记录一次成功拿到的连接；同一连接重复上报不推进代际。 */
+    private fun noteConnected(candidate: IBinder?) {
+        if (connectionTracker.connected(candidate)) {
+            Log.d(tag, "Connection generation -> ${connectionGeneration.value}")
+        }
+    }
+
+    private fun noteDisconnected() {
+        connectionTracker.disconnected()
+        Log.d(tag, "Connection lost, generation -> ${connectionGeneration.value}")
+    }
+
     private val binder: IBinder?
         get() = synchronized(connectionLock) {
             if (!binderQueried) {
@@ -60,6 +83,7 @@ class BinderViewModel @Inject constructor(
                 if (_binder != null) {
                     binderQueried = true
                     Log.d(tag, "Binder acquired, locking cache")
+                    noteConnected(_binder)
                 } else {
                     Log.d(tag, "Binder is null, NOT locking — allowing retry on next access")
                 }
@@ -90,9 +114,12 @@ class BinderViewModel @Inject constructor(
     fun refreshBinder() {
         synchronized(connectionLock) {
             Log.d(tag, "refreshBinder called: previous binderQueried=$binderQueried, previous _binder=${_binder != null}")
+            // 主动刷新视为放弃当前连接：即使重新拿到的是同一个对象，也要让观察者重新登记一次
+            noteDisconnected()
             invalidateBinderCache()
             _binder = queryBinder()
             binderQueried = _binder != null
+            noteConnected(_binder)
             Log.d(tag, "After refreshBinder: binderQueried=$binderQueried, _binder=${_binder != null}")
         }
     }
@@ -120,6 +147,7 @@ class BinderViewModel @Inject constructor(
             is DeadObjectException,
             is RemoteException -> {
                 Log.w(tag, "$operation failed, invalidating binder cache", throwable)
+                noteDisconnected()
                 invalidateBinderCache()
             }
             else -> {
