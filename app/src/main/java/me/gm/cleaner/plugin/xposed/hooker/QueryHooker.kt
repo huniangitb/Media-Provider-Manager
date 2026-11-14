@@ -77,10 +77,10 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
 
         // 按包查询熔断：某应用查询频率异常时降级成「只下推过滤」的轻量路径——过滤条件合进
         // 调用方的查询参数，交回 provider 自己执行，不再反射取 QueryBuilder、不采样、不改写
-        // 反向重定向、不做参数规范化与用量记录。（2026-10-25 事故：单个应用 380 次/秒，
-        // 把 hook 成本放大到 MediaProvider 188% CPU。）
+        // 反向重定向、不做参数规范化与用量记录。阈值按实测成本定：单个应用 380 次/秒
+        // 就能把 hook 开销放大到 MediaProvider 188% CPU。
         // 过滤本身不降级：图片墙这类应用一秒几十次查询，若在熔断期放行原始查询，
-        // 规则要求隐藏的目录会整段可见——这正好是用户反馈「HIDE 拦不住」的形态。
+        // 规则要求隐藏的目录会整段可见（HIDE 形同失效）。
         // 必须排在 matchUri / 模板快照 / Bundle 拷贝之前，被熔断的调用只碰自己的计数器。
         val breakerVerdict = service.queryCircuitBreaker.record(callingPkg)
         val lightweight = breakerVerdict == QueryCircuitBreaker.TRIPPED ||
