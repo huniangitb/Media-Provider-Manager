@@ -55,6 +55,14 @@ class ScanDebouncer(
         val uid: Int,
         val pkg: String,
         val scanParent: Boolean = false,
+        /**
+         * 立即扫描，不等目录静默。
+         *
+         * 去抖是为「一次保存产生几十条写事件」准备的；而 daemon 的 `media_refresh` 是
+         * 「这个落点现在就该进媒体库」的明确要求，再压 2 秒只会让用户看着文件没进相册。
+         * 限速仍由调用方统一施加，这里只改「什么时候轮到它」。
+         */
+        val urgent: Boolean = false,
     )
 
     data class Batch(val dir: String, val requests: List<Request>)
@@ -88,15 +96,24 @@ class ScanDebouncer(
                 slots[dir] = Slot(
                     dir = dir,
                     firstAt = now,
-                    deadline = now + debounceMs,
+                    deadline = if (request.urgent) now else now + debounceMs,
                     requests = linkedMapOf(request.path to request),
                 )
                 return true
             }
             val merged = existing.requests[request.path]
-            // 同一路径既是「扫文件」又是「扫父目录」时，按更强的父目录语义合并
+            val urgent = request.urgent || merged?.urgent == true
+            // 同一路径既是「扫文件」又是「扫父目录」时，按更强的父目录语义合并；
+            // 紧急标记也不能因为后来的普通请求而丢掉
             existing.requests[request.path] =
-                if (merged?.scanParent == true) merged.copy(scanParent = true) else request
+                if (merged?.scanParent == true) merged.copy(scanParent = true, urgent = urgent)
+                else if (urgent) request.copy(urgent = true)
+                else request
+            if (urgent) {
+                // 紧急请求直接到期：不再等静默窗口，也不再受 maxDelayMs 约束
+                existing.deadline = now
+                return true
+            }
             // 续命但不无限续：deadline 只会推后，且不越过 firstAt + maxDelayMs
             val extended = minOf(now + debounceMs, existing.firstAt + maxDelayMs)
             if (extended > existing.deadline) existing.deadline = extended

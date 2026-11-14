@@ -113,6 +113,7 @@ class FuseEventBridge(
     private val eventCount = AtomicLong()
     private val writeDoneCount = AtomicLong()
     private val writeDeniedCount = AtomicLong()
+    private val mediaRefreshCount = AtomicLong()
     private val pingCount = AtomicLong()
     private val droppedCount = AtomicLong()
     private val scanCount = AtomicLong()
@@ -259,6 +260,23 @@ class FuseEventBridge(
                 writeDeniedCount.incrementAndGet()
                 recordDenied(event)
                 event.spath?.let { queryClient.invalidate(it) }
+            }
+
+            event.isMediaRefresh -> {
+                mediaRefreshCount.incrementAndGet()
+                val path = event.spath ?: return
+                // 与 write_done 一样先失效缓存：刷新请求后面紧跟的查询必须看到最新落点
+                queryClient.invalidate(path)
+                debouncer.offer(
+                    ScanDebouncer.Request(
+                        path = path,
+                        uid = event.uid,
+                        pkg = event.pkg,
+                        urgent = true,
+                    ),
+                    clock(),
+                )
+                synchronized(lock) { lock.notifyAll() }
             }
 
             event.isWriteDone -> {
@@ -457,6 +475,7 @@ class FuseEventBridge(
         put("events", eventCount.get())
         put("writeDone", writeDoneCount.get())
         put("writeDenied", writeDeniedCount.get())
+        put("mediaRefresh", mediaRefreshCount.get())
         put("pings", pingCount.get())
         put("dropped", droppedCount.get())
         put("scans", scanCount.get())

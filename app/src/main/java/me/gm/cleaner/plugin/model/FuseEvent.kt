@@ -21,10 +21,14 @@ import org.json.JSONObject
  * `nsp_fs_events` 的一帧（FUSE-EVENTS.md v5 §3）。
  *
  * 事件是**事实**，不是指令：daemon 只告诉我们「谁往哪写完了」，扫不扫、扫哪里由 MPM 决定。
- * 三个 type 语义互斥：
+ * 四个 type 语义互斥：
  * - `write_done`：写已落盘，带 `spath`（存储视图路径，喂扫描的唯一正确路径域）与
  *   `rpath`（真实落盘路径，仅供诊断/对齐）；rename 另带 `src_spath`（源路径要清旧行）；
  * - `write_denied`：写被拒（RO/hide/ACL/容量），文件不存在，**不驱动扫描**，只做记录；
+ * - `media_refresh`：daemon **主动**要求补一次媒体扫描（落点被改写的写操作、FTP 上传）。
+ *   带 `reason`（redirect_write/ftp_upload）与 `media`（image/audio/video）；`spath` 是
+ *   扫描目标，`rpath` 是真实落点（FUSE 未注入该进程时的回退）。与 `write_done` 的区别
+ *   是语义而非字段：后者说"有人写了"，前者说"这个落点现在就要进媒体库"，因此不过去抖。
  * - `ping`：心跳（5s 一次），`dropped` 是**自上次心跳以来**环形队列丢弃的事件数。
  *
  * 解析失败返回 null：事件通道可以丢帧，但绝不能把坏帧当成写完成去扫。
@@ -43,15 +47,19 @@ data class FuseEvent(
     val srcSpath: String?,
     val errno: String?,
     val dropped: Int,
+    val reason: String? = null,
+    val media: String? = null,
 ) {
     val isPing: Boolean get() = type == TYPE_PING
     val isWriteDone: Boolean get() = type == TYPE_WRITE_DONE
     val isWriteDenied: Boolean get() = type == TYPE_WRITE_DENIED
+    val isMediaRefresh: Boolean get() = type == TYPE_MEDIA_REFRESH
 
     companion object {
         const val TYPE_PING = "ping"
         const val TYPE_WRITE_DONE = "write_done"
         const val TYPE_WRITE_DENIED = "write_denied"
+        const val TYPE_MEDIA_REFRESH = "media_refresh"
 
         fun parse(json: String?): FuseEvent? {
             if (json.isNullOrBlank()) return null
@@ -79,6 +87,8 @@ data class FuseEvent(
                     srcSpath = o.optString("src_spath", "").takeIf { it.isNotEmpty() },
                     errno = o.optString("errno", "").takeIf { it.isNotEmpty() },
                     dropped = o.optInt("dropped", 0),
+                    reason = o.optString("reason", "").takeIf { it.isNotEmpty() },
+                    media = o.optString("media", "").takeIf { it.isNotEmpty() },
                 )
             } catch (t: Throwable) {
                 null

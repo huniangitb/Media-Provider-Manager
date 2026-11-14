@@ -1025,7 +1025,8 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
     char sub[EVENTS_SUBSCRIBE_MAX];
     int sub_len = snprintf(sub, sizeof sub,
                            "{\"cmd\":\"SUBSCRIBE\",\"reply\":\"%s\","
-                           "\"filter\":{\"types\":[\"write_done\",\"write_denied\"]}}\n",
+                           "\"filter\":{\"types\":[\"write_done\",\"write_denied\","
+                           "\"media_refresh\"]}}\n",
                            reply);
     if (sub_len <= 0 || sub_len >= (int) sizeof sub) {
         LOGE("events: subscribe frame too long");

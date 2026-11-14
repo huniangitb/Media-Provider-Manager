@@ -80,6 +80,33 @@ class FuseEventTest {
     }
 
     @Test
+    fun `parses media refresh with reason and media class`() {
+        val event = FuseEvent.parse(
+            """{"v":1,"seq":7,"ts":5,"type":"media_refresh","vol":"external_primary",""" +
+                """"uid":10123,"pkg":"com.foo","reason":"redirect_write","media":"image",""" +
+                """"vpath":"/Pictures/a.jpg","spath":"/storage/emulated/0/Pictures/a.jpg",""" +
+                """"rpath":"/data/media/0/DCIM/a.jpg"}"""
+        )!!
+        assertTrue(event.isMediaRefresh)
+        assertFalse(event.isWriteDone)
+        assertEquals("redirect_write", event.reason)
+        assertEquals("image", event.media)
+        assertEquals("/storage/emulated/0/Pictures/a.jpg", event.spath)
+        assertEquals("/data/media/0/DCIM/a.jpg", event.rpath)
+    }
+
+    @Test
+    fun `media refresh without spath is not scannable`() {
+        // 没有 spath 就没有扫描目标：帧本身合法，但消费端必须认得出"扫不了"
+        val event = FuseEvent.parse(
+            """{"v":1,"seq":8,"ts":6,"type":"media_refresh","uid":1,"reason":"ftp_upload"}"""
+        )!!
+        assertNull(event.spath)
+        assertEquals("ftp_upload", event.reason)
+        assertNull(event.media)
+    }
+
+    @Test
     fun `treats empty strings as absent`() {
         val event = FuseEvent.parse(
             """{"v":1,"seq":1,"ts":1,"type":"write_done","uid":1,"pkg":"","op":"create",""" +

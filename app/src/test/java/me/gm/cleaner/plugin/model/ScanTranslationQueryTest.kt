@@ -98,4 +98,53 @@ class ScanTranslationQueryTest {
         assertFalse(d.rewritten)
         assertEquals(ScanTranslation.REASON_PASSTHROUGH, d.reason)
     }
+
+    private fun adjudicated(
+        rule: String,
+        spath: String? = null,
+        scope: String = "app",
+    ) = FuseQueryResult(
+        ok = true,
+        exists = true,
+        denied = false,
+        busy = false,
+        reason = "none",
+        spath = spath,
+        rpath = null,
+        scope = scope,
+        rule = rule,
+    )
+
+    @Test
+    fun `allow verdict suppresses any rewrite`() {
+        // daemon 说这条路径是显式放行的：落点就是入参本身。这里连"spath 不同"的
+        // 坏帧也一并按放行处理——放行是最终裁决，本地规则与翻译都不许再改它。
+        val d = ScanTranslation.decideWithQuery(
+            original,
+            adjudicated(ScanTranslation.RULE_ALLOW, spath = "/storage/emulated/0/DCIM/a.jpg"),
+        )
+        assertFalse(d.rewritten)
+        assertEquals(original, d.path)
+        assertEquals(ScanTranslation.REASON_ALLOW, d.reason)
+    }
+
+    @Test
+    fun `allow verdict is reported even when spath is identical`() {
+        val d = ScanTranslation.decideWithQuery(original, adjudicated(ScanTranslation.RULE_ALLOW, original))
+        assertFalse(d.rewritten)
+        assertEquals(ScanTranslation.REASON_ALLOW, d.reason)
+    }
+
+    @Test
+    fun `missing attribution keeps the old reasons`() {
+        // 旧 daemon 不带 scope/rule：归因字段为空，判定必须与引入归因之前完全一致
+        val same = ScanTranslation.decideWithQuery(original, adjudicated("", spath = original))
+        assertEquals(ScanTranslation.REASON_PASSTHROUGH, same.reason)
+        val moved = ScanTranslation.decideWithQuery(
+            original,
+            adjudicated("", spath = "/storage/emulated/0/DCIM/a.jpg"),
+        )
+        assertTrue(moved.rewritten)
+        assertEquals(ScanTranslation.REASON_QUERY_REDIRECT, moved.reason)
+    }
 }

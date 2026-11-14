@@ -26,6 +26,11 @@ import org.json.JSONObject
  * - `denied=1`：该 uid 访问不到（RO/hide/isolation/sandbox）→ 不扫，只记录；
  * - `exists=0`：翻译成功但目标不存在 → 原样透传（不伪造成功）；
  * - `exists=1`：按 `spath` 扫描。
+ *
+ * [scope] / [rule] 是 daemon 的**归因**：这条结论由哪一级（app/cat/global）的哪一类规则
+ * （allow/hide/ro/redirect/sandbox/isolation）给出。它不参与上面的判定顺序，只用来回答
+ * 「这条路径是谁说了算」——`rule=allow` 表示 daemon 已经明确放行，本地规则不许再把它
+ * 判成拒绝。旧 daemon 不带这两个字段时解析为空串，判定行为与之前完全一致。
  */
 data class FuseQueryResult(
     val ok: Boolean,
@@ -35,6 +40,8 @@ data class FuseQueryResult(
     val reason: String,
     val spath: String?,
     val rpath: String?,
+    val scope: String = "",
+    val rule: String = "",
 ) {
     companion object {
         /** 解析失败/空帧；返回 null 表示「这条响应不可用」，调用方应计入失败并降级。 */
@@ -50,6 +57,9 @@ data class FuseQueryResult(
                     reason = o.optString("reason", ""),
                     spath = o.optString("spath", "").takeIf { it.isNotEmpty() },
                     rpath = o.optString("rpath", "").takeIf { it.isNotEmpty() },
+                    // 归因字段缺失（旧 daemon）时留空：调用方按"没有归因"处理，不猜
+                    scope = o.optString("scope", ""),
+                    rule = o.optString("rule", ""),
                 )
             } catch (t: Throwable) {
                 null

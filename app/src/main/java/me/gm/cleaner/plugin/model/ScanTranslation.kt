@@ -55,6 +55,15 @@ object ScanTranslation {
     const val REASON_QUERY_REDIRECT = "query_redirect"
 
     /**
+     * daemon 明确回了 allow（`rule=allow`）：路径按原样可见、可写，本地 RO/重定向规则
+     * 不再参与。与 [REASON_PASSTHROUGH] 的区别是"有裁决"与"无规则"，统计与日志里要分开。
+     */
+    const val REASON_ALLOW = "allow"
+
+    /** daemon 的归因里表示"显式放行"的规则名。 */
+    const val RULE_ALLOW = "allow"
+
+    /**
      * 改写决策。
      *
      * @param path 最终要扫描的路径
@@ -98,6 +107,8 @@ object ScanTranslation {
         !query.ok -> Decision(original, false, REASON_NO_RULE)
         query.denied -> Decision(original, false, REASON_DENIED)
         !query.exists -> Decision(original, false, REASON_MISSING_TARGET)
+        // 显式放行由 daemon 说了算：此时 spath 通常就等于入参，但语义不是"没规则"
+        query.rule == RULE_ALLOW -> Decision(original, false, REASON_ALLOW)
         query.spath.isNullOrBlank() || query.spath == original ->
             Decision(original, false, REASON_PASSTHROUGH)
 

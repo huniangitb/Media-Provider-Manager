@@ -110,6 +110,47 @@ class ScanDebouncerTest {
     }
 
     @Test
+    fun `urgent request is due in the same tick`() {
+        debouncer.offer(request("/storage/emulated/0/Movies/a.mp4"), 0L)
+        debouncer.offer(
+            ScanDebouncer.Request(
+                "/storage/emulated/0/Movies/b.mp4",
+                10086,
+                "com.foo",
+                urgent = true,
+            ),
+            10L,
+        )
+        // 同一目录：紧急请求把整批拉到当下，普通请求的 2s 静默窗口不再等
+        val batch = debouncer.pollDue(10L)!!
+        assertEquals(2, batch.requests.size)
+        assertNull(debouncer.pollDue(9_999L))
+    }
+
+    @Test
+    fun `urgent flag survives a later ordinary request`() {
+        debouncer.offer(
+            ScanDebouncer.Request("/a/1.jpg", 10086, "com.foo", urgent = true),
+            0L,
+        )
+        debouncer.offer(request("/a/1.jpg"), 100L)
+        val batch = debouncer.pollDue(100L)!!
+        assertTrue(batch.requests[0].urgent)
+    }
+
+    @Test
+    fun `parent scan intent keeps the urgent flag`() {
+        debouncer.offer(
+            ScanDebouncer.Request("/a/1.jpg", 10086, "com.foo", scanParent = true, urgent = true),
+            0L,
+        )
+        debouncer.offer(request("/a/1.jpg"), 100L)
+        val batch = debouncer.pollDue(100L)!!
+        assertTrue(batch.requests[0].scanParent)
+        assertTrue(batch.requests[0].urgent)
+    }
+
+    @Test
     fun `same path written twice keeps one request`() {
         debouncer.offer(request("/a/1.jpg", uid = 1), 0L)
         debouncer.offer(request("/a/1.jpg", uid = 2), 100L)
