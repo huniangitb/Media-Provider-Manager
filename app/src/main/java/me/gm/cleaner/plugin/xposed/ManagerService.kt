@@ -391,11 +391,29 @@ class ManagerService : IManagerService.Stub() {
     }
 
     /**
+     * 模板 JSON 的身份键：模板名 + 用户号，与运行时 [Templates] 的身份键同口径。
+     *
+     * 缺 user_id（旧发布端发布的段、管理端新建的本地模板）按全用户段计，用
+     * [Templates.ALL_USERS_USER_ID] 表示：显式 user 0 与「没写用户」是两种语义，不能合并成
+     * 同一个键——否则工作资料里同名同包的两段会互相顶掉。
+     */
+    private fun templateKey(obj: JSONObject): String {
+        val name = obj.optString("template_name")
+        val raw = obj.opt("user_id")
+        val userId = when {
+            raw == null || raw == JSONObject.NULL -> Templates.ALL_USERS_USER_ID
+            raw is Number -> raw.toInt()
+            else -> raw.toString().trim().toIntOrNull() ?: Templates.ALL_USERS_USER_ID
+        }
+        return "$name#$userId"
+    }
+
+    /**
      * 合并本地配置与远程配置，返回 JSON 字符串。
      *
-     * 合并规则（优先级：本地 > 远程）：
-     * 1. 以远程模板为基座
-     * 2. 本地模板覆盖同名模板（template_name 作为合并键）
+     * 合并规则（优先级：远程 > 本地）：
+     * 1. 以远程模板为基座——远程段是注入器发布的同一份真值，FUSE 已按它裁决
+     * 2. 本地模板只在远程没有同键段（名 + 用户号）时补充
      * 3. 仅存在于本地的模板追加到末尾
      */
     private fun mergeTemplates(localJson: String?, remoteJson: String?): String {
@@ -413,34 +431,26 @@ class ManagerService : IManagerService.Stub() {
             JSONArray()
         }
 
-        // 建立 template_name → 本地模板 的索引
-        val localByName = mutableMapOf<String, JSONObject>()
+        // 建立「名 + 用户号」→ 本地模板 的索引
+        val localByKey = mutableMapOf<String, JSONObject>()
         for (i in 0 until localArray.length()) {
             val obj = localArray.optJSONObject(i) ?: continue
-            val name = obj.optString("template_name")
-            if (name.isNotEmpty()) localByName[name] = obj
+            if (obj.optString("template_name").isEmpty()) continue
+            localByKey[templateKey(obj)] = obj
         }
 
-        // 构建合并结果：以远程为基，同名的被本地覆盖
+        // 构建合并结果：远程段为准，本地只在没有同键段时补充
         val merged = JSONArray()
 
         for (i in 0 until remoteArray.length()) {
             val remoteObj = remoteArray.optJSONObject(i) ?: continue
-            val name = remoteObj.optString("template_name")
-            if (name.isEmpty()) continue
-
-            if (localByName.containsKey(name)) {
-                // 本地存在同名模板 → 用本地方覆盖远程
-                merged.put(localByName[name]!!)
-                localByName.remove(name)
-            } else {
-                // 仅远程 → 直接使用
-                merged.put(remoteObj)
-            }
+            if (remoteObj.optString("template_name").isEmpty()) continue
+            merged.put(remoteObj)
+            localByKey.remove(templateKey(remoteObj))
         }
 
         // 追加仅在本地存在的模板
-        for (entry in localByName) {
+        for (entry in localByKey) {
             merged.put(entry.value)
         }
 
@@ -557,24 +567,23 @@ class ManagerService : IManagerService.Stub() {
                 val remoteJson = remoteSp?.read()
                 val filtered = if (!remoteJson.isNullOrBlank()) {
                     val localBefore = ruleSp.read()
-                    val remoteNames = try {
+                    // 键是「名 + 用户号」：只按名字过滤会把工作资料里同名的一段连带挡掉
+                    val remoteKeys = try {
                         val arr = JSONArray(remoteJson)
-                        (0 until arr.length()).map { arr.getJSONObject(it).optString("template_name") }
-                            .filter { it.isNotEmpty() }.toSet()
+                        (0 until arr.length()).map { templateKey(arr.getJSONObject(it)) }.toSet()
                     } catch (_: Exception) { emptySet<String>() }
-                    val localNamesBefore = try {
+                    val localKeysBefore = try {
                         val arr = JSONArray(localBefore ?: "[]")
-                        (0 until arr.length()).map { arr.getJSONObject(it).optString("template_name") }
-                            .filter { it.isNotEmpty() }.toSet()
+                        (0 until arr.length()).map { templateKey(arr.getJSONObject(it)) }.toSet()
                     } catch (_: Exception) { emptySet<String>() }
-                    val remoteOnly = remoteNames - localNamesBefore
+                    val remoteOnly = remoteKeys - localKeysBefore
                     if (remoteOnly.isNotEmpty()) {
                         try {
                             val incoming = JSONArray(what)
                             val filtered = JSONArray()
                             for (i in 0 until incoming.length()) {
                                 val obj = incoming.getJSONObject(i)
-                                if (obj.optString("template_name") !in remoteOnly) {
+                                if (templateKey(obj) !in remoteOnly) {
                                     filtered.put(obj)
                                 }
                             }

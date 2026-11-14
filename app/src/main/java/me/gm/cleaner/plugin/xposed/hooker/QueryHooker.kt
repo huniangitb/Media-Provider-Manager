@@ -110,6 +110,7 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         val redirectMappings = templates.reverseRedirectMappingsForDisplay(
             applicableTemplates,
             QueryFilter.isSandboxEffective(scopedTemplates),
+            callingPkg,
         )
         if (scopedTemplates.isEmpty() && !shouldRecord && redirectMappings.isEmpty()) {
             return chain.proceed()

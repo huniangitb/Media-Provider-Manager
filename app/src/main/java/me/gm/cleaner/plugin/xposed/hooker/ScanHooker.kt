@@ -115,8 +115,8 @@ class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, 
                 if (applicableTemplates.isEmpty()) {
                     return chain.proceed()
                 }
-                val readOnly = templates.isReadOnlyPath(applicableTemplates, original)
-                val translated = templates.resolveRedirect(applicableTemplates, original)
+                val readOnly = templates.isReadOnlyPath(applicableTemplates, original, callingPkg)
+                val translated = templates.resolveRedirect(applicableTemplates, original, callingPkg)
                 // 只在真正需要翻译时才做存在性检查（stat）：无规则/无命中时就省掉这次 IO
                 val targetExists = translated != original && !readOnly && File(translated).exists()
                 ScanTranslation.decide(original, translated, readOnly, targetExists).let {

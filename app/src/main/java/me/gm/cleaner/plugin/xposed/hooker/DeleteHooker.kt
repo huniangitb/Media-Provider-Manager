@@ -215,7 +215,7 @@ class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         // 批量删除时这里会逐行匹配：先廉价判断「有没有任何只读规则」，没有就整段跳过。
         try {
             val hasReadOnly = applicableTemplates.any { !it.readOnlyPaths.isNullOrEmpty() } &&
-                    data.any { d -> templates.isReadOnlyPath(applicableTemplates, d) }
+                    data.any { d -> templates.isReadOnlyPath(applicableTemplates, d, callingPkg) }
             if (hasReadOnly) {
                 return 0
             }

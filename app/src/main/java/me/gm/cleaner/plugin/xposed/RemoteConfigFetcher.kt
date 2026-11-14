@@ -57,15 +57,28 @@ class RemoteConfigFetcher(
          * 取不到（JNI 未加载、injector 不在、旧广播没有 switches）时返回 null，
          * 调用方保持模板自带的值。
          */
-        fun fetchGlobalInjectSwitch(): Boolean? {
+        fun fetchGlobalInjectSwitch(): Boolean? =
+            TemplateCompat.switchesFromStatic(fetchSwitchesPayload()).globalInject
+
+        /**
+         * 取只含开关的轻量载荷。
+         *
+         * SWITCHES 不带 app_rules（规则文件原文），响应小得多，配置接近单帧上限时
+         * 才不至于整份 STATIC 被拒发。旧模块不认这条命令，会落到 GET 分支返回模板，
+         * 所以拿到的载荷里没有 `"type":"switches"` 就回退 STATIC。
+         */
+        private fun fetchSwitchesPayload(): String? {
             if (!NativeConfigBridge.ensureLoaded()) return null
-            val payload = try {
-                NativeConfigBridge.nativeFetchConfig("STATIC")
-            } catch (t: Throwable) {
-                L.e("RemoteConfigFetcher", "STATIC fetch failed", t)
-                return null
-            }
-            return TemplateCompat.switchesFromStatic(payload).globalInject
+            val small = fetchOrNull("SWITCHES")
+            if (small != null && small.contains("\"type\":\"switches\"")) return small
+            return fetchOrNull("STATIC")
+        }
+
+        private fun fetchOrNull(cmd: String): String? = try {
+            NativeConfigBridge.nativeFetchConfig(cmd)
+        } catch (t: Throwable) {
+            L.e("RemoteConfigFetcher", "$cmd fetch failed", t)
+            null
         }
 
         /**
@@ -112,16 +125,8 @@ class RemoteConfigFetcher(
          * 一次请求取齐 global_inject 与 skip_system_apps；取不到（JNI 未加载、injector
          * 不在、旧广播没有 switches）返回 null，调用方保持原值。
          */
-        internal fun fetchGlobalSwitches(): TemplateCompat.GlobalSwitches? {
-            if (!NativeConfigBridge.ensureLoaded()) return null
-            val payload = try {
-                NativeConfigBridge.nativeFetchConfig("STATIC")
-            } catch (t: Throwable) {
-                L.e("RemoteConfigFetcher", "STATIC fetch failed", t)
-                return null
-            }
-            return TemplateCompat.switchesFromStatic(payload)
-        }
+        internal fun fetchGlobalSwitches(): TemplateCompat.GlobalSwitches? =
+            TemplateCompat.switchesFromStatic(fetchSwitchesPayload())
 
         /** 记住本次读到的开关；null 表示这次读不到，保持原值 */
         internal fun rememberGlobalSwitches(switches: TemplateCompat.GlobalSwitches?) {

@@ -36,7 +36,11 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 #define CONFIG_BROADCAST_SOCKET "nsp_config_broadcast"
-#define BROADCAST_RECEIVE_MAX_SIZE (256 * 1024)
+/* 单帧配置 JSON 的上限，与 injector 侧 config_publisher.c 的 CONFIG_REPLY_MAX
+ * 同值。多留 1 字节：接收端带 MSG_TRUNC 调用 recv，返回值是数据报的真实长度，
+ * 超过这个值说明对端发来了超限帧——截断后的 JSON 解析出来是"少了若干条规则"
+ * 的配置，按残缺规则去裁剪用户数据比不更新更危险，所以一律当失败，保留旧值。 */
+#define BROADCAST_RECEIVE_MAX_SIZE (192 * 1024 + 1)
 #define RECV_TIMEOUT_MS 3000
 
 /* ─── Helper: bracket-counting array extraction ─── */
@@ -359,6 +363,13 @@ static char* transform_templates(const char *src) {
     return out;
 }
 
+/* injector 在配置超过单帧上限时会显式回一个 {"type":"error","error":"oversize"}
+   小包，而不是发半截 JSON。这类包要当失败处理（调用方保留旧配置），不能
+   当空配置——空配置意味着"没有任何规则"，会把本该隔离的路径放出去。 */
+static int is_oversize_error(const char *payload) {
+    return payload != NULL && strstr(payload, "\"error\":\"oversize\"") != NULL;
+}
+
 /* ─── JNI entry point ─── */
 
 JNIEXPORT jstring JNICALL
@@ -418,10 +429,18 @@ Java_me_gm_cleaner_plugin_xposed_NativeConfigBridge_nativeFetchConfig(
 
     char *raw = malloc(BROADCAST_RECEIVE_MAX_SIZE);
     if (!raw) { LOGE("malloc failed"); close(sock); return NULL; }
-    ssize_t n = recv(sock, raw, BROADCAST_RECEIVE_MAX_SIZE - 1, MSG_DONTWAIT);
+    ssize_t n = recv(sock, raw, BROADCAST_RECEIVE_MAX_SIZE - 1, MSG_DONTWAIT | MSG_TRUNC);
     close(sock);
+    if (n > BROADCAST_RECEIVE_MAX_SIZE - 1) {
+        LOGE("recv oversize: %zd > %d, keeping the previous config", n, BROADCAST_RECEIVE_MAX_SIZE - 1);
+        free(raw); return NULL;
+    }
     if (n <= 0) { LOGE("recv failed"); free(raw); return NULL; }
     raw[n] = '\0';
+    if (is_oversize_error(raw)) {
+        LOGE("injector refused the reply as oversize, keeping the previous config");
+        free(raw); return NULL;
+    }
 
     LOGD("recv OK: %zd bytes, preview: %.200s", n, raw);
 
@@ -556,7 +575,12 @@ Java_me_gm_cleaner_plugin_xposed_NativeConfigBridge_nativeSubscribeConfig(
         // poll 可读 → 读取数据
         char *raw = malloc(BROADCAST_RECEIVE_MAX_SIZE);
         if (!raw) continue;
-        ssize_t n = recv(sock, raw, BROADCAST_RECEIVE_MAX_SIZE - 1, MSG_DONTWAIT);
+        ssize_t n = recv(sock, raw, BROADCAST_RECEIVE_MAX_SIZE - 1, MSG_DONTWAIT | MSG_TRUNC);
+        if (n > BROADCAST_RECEIVE_MAX_SIZE - 1) {
+            LOGE("subscribe oversize: %zd > %d, dropped", n, BROADCAST_RECEIVE_MAX_SIZE - 1);
+            free(raw);
+            continue;
+        }
         if (n < 0) {
             int e = errno;
             free(raw);

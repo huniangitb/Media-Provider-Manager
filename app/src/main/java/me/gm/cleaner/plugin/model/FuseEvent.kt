@@ -59,6 +59,12 @@ data class FuseEvent(
                 val o = JSONObject(json)
                 val type = o.optString("type", "")
                 if (type.isEmpty()) return null
+                val vpath = o.optString("vpath", "").takeIf { it.isNotEmpty() }
+                val spath = o.optString("spath", "").takeIf { it.isNotEmpty() }
+                /* 写事件的 spath 必须是 vpath 的落地路径：同一条事件里两者不自洽，
+                   说明帧本身坏了（截断、拼错），拿去扫描会扫一条不存在的路径。 */
+                if (type == "write_done" && vpath != null && spath != null && !spath.endsWith(vpath))
+                    return null
                 FuseEvent(
                     type = type,
                     seq = o.optLong("seq", 0L),
@@ -66,8 +72,8 @@ data class FuseEvent(
                     uid = o.optInt("uid", -1),
                     pkg = o.optString("pkg", ""),
                     op = o.optString("op", ""),
-                    vpath = o.optString("vpath", "").takeIf { it.isNotEmpty() },
-                    spath = o.optString("spath", "").takeIf { it.isNotEmpty() },
+                    vpath = vpath,
+                    spath = spath,
                     rpath = o.optString("rpath", "").takeIf { it.isNotEmpty() },
                     srcVpath = o.optString("src_vpath", "").takeIf { it.isNotEmpty() },
                     srcSpath = o.optString("src_spath", "").takeIf { it.isNotEmpty() },

@@ -900,9 +900,11 @@ class TemplatesTest {
         """.trimIndent()
         // 管理端（不传 processUserId）两个用户的段都要看得到
         assertEquals(2, Templates(json).values.size)
-        // 工作资料进程：两段都进判定表（主用户段一直保留，缺 user_id 的旧配置也按主用户算）
+        // 工作资料进程：只吃自己那段。段里的 user_id 就是这段规则所属的用户，
+        // 显式 0 只对主用户成立（全用户要写 -1 / 不写 user_id），否则分身规则会
+        // 拿着主用户的路径假设去改工作资料的数据。
         assertEquals(
-            listOf(0, 10),
+            listOf(10),
             Templates(json, processUserId = 10)
                 .getApplicableTemplates("com.app.dual").map { it.userId },
         )

@@ -393,7 +393,7 @@ class FuseEventBridge(
             if (applicable.isEmpty()) {
                 request.path
             } else {
-                snapshot.resolveRedirect(applicable, request.path)
+                snapshot.resolveRedirect(applicable, request.path, request.pkg)
             }
         } catch (t: Throwable) {
             request.path
@@ -441,8 +441,8 @@ class FuseEventBridge(
         if (applicable.isEmpty()) {
             return ScanTranslation.Decision(request.path, false, ScanTranslation.REASON_PASSTHROUGH)
         }
-        val readOnly = snapshot.isReadOnlyPath(applicable, request.path)
-        val translated = snapshot.resolveRedirect(applicable, request.path)
+        val readOnly = snapshot.isReadOnlyPath(applicable, request.path, request.pkg)
+        val translated = snapshot.resolveRedirect(applicable, request.path, request.pkg)
         val targetExists = translated != request.path && !readOnly && File(translated).exists()
         return ScanTranslation.decide(request.path, translated, readOnly, targetExists).let {
             it.copy(reason = ScanTranslation.REASON_FALLBACK_LOCAL + ":" + it.reason)

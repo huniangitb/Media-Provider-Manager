@@ -142,7 +142,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
 
         /** INTERCEPT */
         val shouldIntercept = templates
-            .applyTemplates(insertTemplates, listOf(data), listOf(mimeType)).first()
+            .applyTemplates(insertTemplates, listOf(data), listOf(mimeType), callingPkg).first()
         if (shouldIntercept) {
             return null
         }
@@ -150,7 +150,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         // 只读路径检查：若 data 在 readOnlyPaths 中则拒绝写入
         if (!data.isNullOrEmpty()) {
             try {
-                if (templates.isReadOnlyPath(applicableTemplates, data)) {
+                if (templates.isReadOnlyPath(applicableTemplates, data, callingPkg)) {
                     return null
                 }
             } catch (_: Exception) {}
@@ -159,7 +159,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
             // 落盘方不会替我们建目录，目标父目录建不出来时保持原路径——
             // 让这次插入按原语义落盘，而不是悄悄写失败。
             try {
-                val redirectData = templates.resolveRedirect(applicableTemplates, data)
+                val redirectData = templates.resolveRedirect(applicableTemplates, data, callingPkg)
                 when {
                     redirectData == data -> {}
                     NspFileUtils.ensureParentDir(redirectData) -> {

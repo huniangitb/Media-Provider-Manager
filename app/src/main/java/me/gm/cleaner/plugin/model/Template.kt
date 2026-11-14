@@ -89,27 +89,40 @@ class Templates(
     private val skipSystemApps: Boolean = false,
     /** 包名 → 是否系统应用；为空表示无法判定，此时 [skipSystemApps] 不生效 */
     private val systemAppLookup: ((String) -> Boolean)? = null,
-    /** 本进程所在用户；为空表示不按用户裁剪（管理端要能看到并编辑全部用户的段） */
+    /**
+     * 本进程所在用户；为空表示不按用户裁剪（管理端要能看到并编辑全部用户的段）。
+     *
+     * 非空时只有「本用户段 + 全用户段（未标注 user_id / -1）」参与规则判定，与 FUSE 的
+     * 「精确用户优先、回退 -1」口径一致。
+     */
     private val processUserId: Int? = null,
 ) {
     private val _values = mutableListOf<Template>()
     val values: List<Template>
         get() = _values
 
-    /** 模板的身份键：同一包名在不同用户下各有一段，只按名字去重会互相覆盖 */
+    /**
+     * 模板的身份键：同一包名在不同用户下各有一段，只按名字去重会互相覆盖。
+     *
+     * 未标注用户的段（旧发布端不写 user_id）用 `#*`，与显式 user 0 的 `#0` 分开：
+     * 前者是全用户段，后者只对主用户生效，合并成同一个键会把两种语义混成一种。
+     */
     private fun identityKey(template: Template): String =
-        "${template.templateName}#${template.userId ?: 0}"
+        "${template.templateName}#${template.userId ?: ALL_USERS_USER_ID}"
 
-    /** 本地 + 远程（优先级：本地 > 远程，同名同用户去重） */
+    /**
+     * 生效模板 = 远程段为主 + 本地段补充。
+     *
+     * 远程段是注入器从应用自己的配置目录发布的同一份真值，FUSE 已按它裁决路径；本地段是
+     * 管理端额外叠加的规则。同一个键上两者冲突时以远程为准——否则界面里一条旧本地模板
+     * 就能把 FUSE 实际生效的配置顶掉，媒体侧看到的规则与物理 I/O 走的那套不一致。
+     * 用户维同样在合并时裁剪：远程会把所有用户的段一起送来（发布端只做过滤不做裁剪）。
+     */
     private val mergedValues: List<Template> by lazy {
-        _values.toMutableList().apply {
-            val localKeys = _values.map { identityKey(it) }.toSet()
-            for (rt in remoteValues) {
-                if (identityKey(rt) !in localKeys) {
-                    add(rt.copy(source = Template.SOURCE_REMOTE))
-                }
-            }
-        }
+        val remote = remoteValues.filter { belongsToProcessUser(it) }
+            .map { it.copy(source = Template.SOURCE_REMOTE) }
+        val remoteKeys = remote.mapTo(HashSet()) { identityKey(it) }
+        remote + _values.filter { identityKey(it) !in remoteKeys }
     }
 
     /** 参与规则判定的模板：injector 应用段写了 OFF（inject_enable=false）时该模板的规则不生效 */
@@ -125,12 +138,45 @@ class Templates(
      * （[activeValues]），该包名拿到的模板列表整体清空（见 [getFilteredTemplates] /
      * [getApplicableTemplates]）。
      */
-    private val injectionDisabledPackages: Set<String> by lazy {
+    private val injectionDisabledSegments: List<Pair<String, Int>> by lazy {
         mergedValues.asSequence()
             .filter { it.injectEnable == false }
-            .flatMap { (it.applyToApp ?: emptyList()).asSequence() }
-            .filter { it.isNotEmpty() && it != "*" }
-            .toSet()
+            .flatMap { template ->
+                val owner = template.userId ?: ALL_USERS_USER_ID
+                (template.applyToApp ?: emptyList()).asSequence()
+                    .filter { it.isNotEmpty() && it != "*" }
+                    .map { it to owner }
+            }
+            .toList()
+    }
+
+    /** 全用户段（未标注用户 / user_id=-1）里的 OFF：对所有用户生效 */
+    private val injectionDisabledAllUsers: Set<String> by lazy {
+        injectionDisabledSegments.filter { it.second == ALL_USERS_USER_ID }.mapTo(HashSet()) { it.first }
+    }
+
+    /** 显式用户段里的 OFF：键是「包名#用户号」，只关掉那个用户的应用 */
+    private val injectionDisabledUsers: Set<String> by lazy {
+        injectionDisabledSegments.filter { it.second != ALL_USERS_USER_ID }
+            .mapTo(HashSet()) { "${it.first}#${it.second}" }
+    }
+
+    /** 管理端（[processUserId] 为空）没有用户维：任一段 OFF 都算这个应用已被关掉，与旧行为一致 */
+    private val injectionDisabledPackages: Set<String> by lazy {
+        injectionDisabledSegments.mapTo(HashSet()) { it.first }
+    }
+
+    /**
+     * 该包名当前进程的用户是否被应用段关掉了注入。
+     *
+     * 用户维必须参与：工作资料/应用分身里同一个包名各有一段，A 用户写了 OFF 不能把 B 用户的
+     * 应用一起关掉（那会让 B 用户的规则整片失效）。没写 user_id 的段按全用户处理。
+     */
+    private fun isInjectionDisabled(packageName: String): Boolean {
+        if (packageName.isEmpty()) return false
+        if (packageName in injectionDisabledAllUsers) return true
+        val mine = processUserId ?: return packageName in injectionDisabledPackages
+        return "$packageName#$mine" in injectionDisabledUsers
     }
 
     // 按 (操作, 包名) 缓存的过滤结果。
@@ -147,7 +193,24 @@ class Templates(
      */
     private val resolvedRulePathCache = ConcurrentHashMap<String, String>()
 
+    /**
+     * 管理端没能还原的规则（段内自定义变量等）。
+     *
+     * 这类规则在框架侧仍然生效，管理端没有取值来源，只能按「不命中」处理——把它们当字面
+     * 路径去比同样是永远不命中，但那样看不出规则被丢掉了。收集起来供界面与测试核对。
+     */
+    internal val unsupportedRules: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     companion object {
+        /** 未标注用户 / user_id=-1 的段：对所有用户生效（FUSE 的 -1 回退段与旧发布端数据） */
+        internal const val ALL_USERS_USER_ID = -1
+
+        /** 框架支持、管理端能还原的变量：`$package` 与 `${package}` */
+        private val PACKAGE_VAR_REGEX = Regex("[$](?:[{]package[}]|package)")
+
+        /** 任意变量引用（含段内自定义变量）：展开后仍有它，说明管理端还原不了这条规则 */
+        private val VAR_REF_REGEX = Regex("[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?")
+
         private const val MAX_CACHE_SIZE = 512
 
         /** 规则路径解析缓存的条目上限（键是配置里的原始路径，数量由配置决定） */
@@ -213,7 +276,7 @@ class Templates(
     fun getFilteredTemplates(operation: String, packageName: String): List<Template> {
         val pkg = packageName
         return cached("$operation:$pkg") {
-            if (pkg in injectionDisabledPackages) {
+            if (isInjectionDisabled(pkg)) {
                 // 该应用的注入已被应用段关闭：不吃任何规则，全局模板也不套过来
                 emptyList()
             } else {
@@ -236,7 +299,7 @@ class Templates(
     fun getApplicableTemplates(packageName: String): List<Template> {
         val pkg = packageName
         return cached("$APPLICABLE_CACHE_PREFIX$pkg") {
-            if (pkg in injectionDisabledPackages) {
+            if (isInjectionDisabled(pkg)) {
                 emptyList()
             } else {
                 orderByScope(activeValues, pkg, hasExplicitTemplate(pkg))
@@ -321,8 +384,11 @@ class Templates(
      * 段内没写 user_id 或写 0 时按主用户处理——旧版 injector 只发 user 0 的段。
      */
     private fun belongsToProcessUser(template: Template): Boolean {
-        val owner = template.userId ?: return true
-        if (owner == 0) return true
+        val owner = template.userId ?: ALL_USERS_USER_ID
+        // 未标注用户（旧发布端不写 user_id）与显式 -1 都是全用户段：FUSE 侧查应用配置也是
+        // 「先精确 user_id、再回退 -1」，两者落在同一条上。显式 user 0 只对主用户生效——
+        // 把它当成全用户会让工作资料的进程吃到主用户的规则。
+        if (owner == ALL_USERS_USER_ID) return true
         val mine = processUserId ?: return true
         return owner == mine
     }
@@ -376,23 +442,26 @@ class Templates(
     }
 
     fun applyTemplates(
-        templates: List<Template>, dataList: List<String>, mimeTypeList: List<String>
+        templates: List<Template>,
+        dataList: List<String>,
+        mimeTypeList: List<String>,
+        packageName: String = "",
     ): List<Boolean> {
         if (templates.isEmpty()) return dataList.map { false }
         val scopes = templates.scopedGroups()
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
         // 重定向先定落点再判沙盒：写入走的是 source 路径，落盘在 target，沙盒要按落点裁决
-        val redirectTargets = redirectTargetPrefixes(templates)
+        val redirectTargets = redirectTargetPrefixes(templates, packageName)
         val isRedirectLanding: (String) -> Boolean = { path ->
             redirectTargets.any {
-                FileUtils.contains(it, resolveRedirectInternal(templates, path))
+                RulePattern.matches(it, resolveRedirectInternal(templates, path, packageName))
             }
         }
         return dataList.zip(mimeTypeList).map { (data, mimeType) ->
             val mediaType = MimeUtils.resolveMediaType(mimeType)
             // 作用域优先：由高到低，第一个对这条数据表态的作用域决定结果
             scopes.firstNotNullOfOrNull { scope ->
-                scope.decide(data, mediaType, globalSandboxOverridden, isRedirectLanding)
+                scope.decide(data, mediaType, globalSandboxOverridden, isRedirectLanding, packageName)
             } ?: false
         }
     }
@@ -407,9 +476,10 @@ class Templates(
         mediaType: Int,
         globalSandboxOverridden: Boolean,
         isRedirectLanding: (String) -> Boolean,
+        packageName: String,
     ): Boolean? {
         if (any { template ->
-                template.allowPaths?.any { FileUtils.contains(resolveRulePath(it), data) } == true
+                template.allowPaths?.any { matchesRule(it, data, packageName) } == true
             }) {
             return false
         }
@@ -423,15 +493,15 @@ class Templates(
         val rejected = any { template ->
             (template.permittedMediaTypes != null && template.permittedMediaTypes.isNotEmpty() &&
                     mediaType !in template.permittedMediaTypes) ||
-                    template.filterPath?.any { FileUtils.contains(resolveRulePath(it), data) } == true
+                    template.filterPath?.any { matchesRule(it, data, packageName) } == true
         }
         return if (rejected) true else null
     }
 
     /** 所有重定向规则的落点前缀（已解析成绝对路径） */
-    private fun redirectTargetPrefixes(templates: List<Template>): List<String> =
+    private fun redirectTargetPrefixes(templates: List<Template>, packageName: String): List<String> =
         templates.flatMap { it.redirectRules.orEmpty() }
-            .map { resolveRulePath(it.target) }
+            .map { resolveRulePath(it.target, packageName) }
             .distinct()
 
     /**
@@ -459,20 +529,46 @@ class Templates(
     }
 
     /**
-     * 规则路径规范化：解析为绝对路径并去掉尾部分隔符。
-     * 规则里的 "/DCIM/" 与 "/DCIM" 等价，避免拼接时丢分隔符或 contains() 匹配失败。
+     * 规则路径规范化：展开变量、解析为绝对路径并去掉尾部分隔符。
+     * 规则里的 "/DCIM/" 与 "/DCIM" 等价，避免拼接时丢分隔符或匹配失败。
+     *
+     * 带变量的规则不进缓存：同一个规则串在不同调用方下展开结果不同。
      */
-    private fun resolveRulePath(path: String): String {
-        resolvedRulePathCache[path]?.let { return it }
-        val resolved = resolveRulePathUncached(path)
+    private fun resolveRulePath(raw: String, packageName: String = ""): String {
+        val expanded = expandRuleVars(raw, packageName)
+        if (expanded != raw) return resolveRulePathUncached(expanded)
+        resolvedRulePathCache[raw]?.let { return it }
+        val resolved = resolveRulePathUncached(raw)
         if (resolvedRulePathCache.size >= MAX_PATH_CACHE_SIZE) resolvedRulePathCache.clear()
-        resolvedRulePathCache[path] = resolved
+        resolvedRulePathCache[raw] = resolved
         return resolved
     }
 
     private fun resolveRulePathUncached(path: String): String {
         val abs = resolvePath(path)
         return if (abs.length > 1) abs.trimEnd('/') else abs
+    }
+
+    /** `$package` / `${package}` → 调用方包名；包名未知时原样保留，由 [matchesRule] 判为不支持 */
+    private fun expandRuleVars(raw: String, packageName: String): String =
+        if (packageName.isEmpty() || '$' !in raw) raw else raw.replace(PACKAGE_VAR_REGEX, packageName)
+
+    /**
+     * 规则是否命中路径。
+     *
+     * 框架侧对 HIDE/RO/ALLOW 与 REDIRECT 的 source 都接受 [RulePattern] 模式与 `$变量`。
+     * 管理端只能还原 `$package`；其余变量（段内自定义变量）没有任何取值来源，只能显式判为
+     * 「不支持」而不是当字面路径去比较——字面比较永远不命中，等于悄悄把规则丢掉。命中的
+     * 不支持规则记进 [unsupportedRules] 供界面与测试核对。
+     */
+    private fun matchesRule(rawRule: String, path: String, packageName: String): Boolean {
+        if (rawRule.isEmpty()) return false
+        val expanded = expandRuleVars(rawRule, packageName)
+        if (VAR_REF_REGEX.containsMatchIn(expanded)) {
+            unsupportedRules.add(rawRule)
+            return false
+        }
+        return RulePattern.matches(resolveRulePath(expanded), path)
     }
 
     /**
@@ -485,6 +581,19 @@ class Templates(
         if (from.isEmpty()) return null
         // 目标目录嵌套在源目录内时（如 /DCIM → /DCIM/Backup），已经在目标里的路径不再重复改写
         if (guardIdempotent && isUnderOrEqual(to, from) && isUnderOrEqual(path, to)) return null
+        if (RulePattern.isPattern(from)) {
+            // 模式源按 fnmatch 整体匹配，再取「首个通配符之前的字面长度」切后缀拼落点，
+            // 与框架 check_redir_rule 的切法一致（/Download/*.mp3 命中 /Download/a.mp3 → a.mp3）
+            if (!RulePattern.toRegex(from).matches(path)) return null
+            val literal = RulePattern.literalPrefixLength(from)
+            val suffix = if (literal >= path.length) "" else path.substring(literal)
+            val base = to.trimEnd('/')
+            return when {
+                suffix.isEmpty() -> base
+                suffix.startsWith("/") -> base + suffix
+                else -> "$base/$suffix"
+            }
+        }
         if (path.equals(from, ignoreCase = true)) return to
         if (!isUnderOrEqual(path, from)) return null
         return to + path.substring(from.length)
@@ -505,25 +614,51 @@ class Templates(
      * 仅检查 readOnlyPaths 非空的模板；应用专属模板只对自己的应用生效。
      */
     fun isReadOnlyPath(path: String, packageName: String = ""): Boolean =
-        isReadOnlyPath(getApplicableTemplates(packageName), path)
+        isReadOnlyPath(getApplicableTemplates(packageName), path, packageName)
 
     /**
      * 用已经取好的模板快照做只读检查（热路径专用：一次拦截里模板快照与重定向规则只取一次，
      * 不再为每个路径重复查 LRU 缓存）。
      */
-    fun isReadOnlyPath(applicableTemplates: List<Template>, path: String): Boolean =
-        isReadOnlyPathInternal(applicableTemplates, path)
+    fun isReadOnlyPath(
+        applicableTemplates: List<Template>,
+        path: String,
+        packageName: String = "",
+    ): Boolean = isReadOnlyPathInternal(applicableTemplates, path, packageName)
 
-    private fun isReadOnlyPathInternal(templates: List<Template>, path: String): Boolean {
+    /**
+     * 只读裁决，与框架 `br_resolve_decl` 的逐层口径同构：
+     * 作用域从高到低，**第一个有声明的作用域说了算**；层内 ALLOW 先于 RO
+     * （框架的固定次序是 HIDE > ALLOW > RO > REDIRECT）。
+     *
+     * 旧实现把所有层的 RO 做并集，于是应用段写 ALLOW 也取消不掉全局段的 RO，
+     * 而框架那边同一个路径是可写的。
+     */
+    private fun isReadOnlyPathInternal(
+        templates: List<Template>,
+        path: String,
+        packageName: String,
+    ): Boolean {
         if (path.isEmpty()) return false
         // 重定向让 source 与 target 指向同一份文件，两个方向都要检查：
         // 只读规则写在 source 上时，落到 target 的文件同样受保护（反之亦然）
-        val candidates = arrayOf(path, resolveRedirectInternal(templates, path), reverseRedirect(templates, path))
-        return candidates.any { candidate ->
-            templates.any { t ->
-                t.readOnlyPaths?.any { FileUtils.contains(resolveRulePath(it), candidate) } == true
+        val candidates = arrayOf(
+            path,
+            resolveRedirectInternal(templates, path, packageName),
+            reverseRedirect(templates, path, packageName),
+        )
+        for (scope in templates.scopedGroups()) {
+            // ALLOW 只按虚拟路径判：框架里 ALLOW 的作用是「不重定向、放行到自身」，
+            // 用重定向落点去套 ALLOW 会凭空造出一条豁免。
+            if (scope.any { t -> t.allowPaths?.any { matchesRule(it, path, packageName) } == true }) {
+                return false
             }
+            val readOnly = scope.any { t ->
+                t.readOnlyPaths?.any { rule -> candidates.any { matchesRule(rule, it, packageName) } } == true
+            }
+            if (readOnly) return true
         }
+        return false
     }
 
     /**
@@ -533,42 +668,55 @@ class Templates(
      * 只遍历该应用自己的模板，因此 A 应用的重定向规则不会作用到 B 应用。
      */
     fun resolveRedirect(path: String, packageName: String = ""): String =
-        resolveRedirect(getApplicableTemplates(packageName), path)
+        resolveRedirect(getApplicableTemplates(packageName), path, packageName)
 
     /** 用已经取好的模板快照做重定向（热路径专用，避免重复查 LRU 缓存） */
-    fun resolveRedirect(applicableTemplates: List<Template>, path: String): String =
-        resolveRedirectInternal(applicableTemplates, path)
+    fun resolveRedirect(
+        applicableTemplates: List<Template>,
+        path: String,
+        packageName: String = "",
+    ): String = resolveRedirectInternal(applicableTemplates, path, packageName)
 
-    private fun resolveRedirectInternal(templates: List<Template>, path: String): String =
-        remapByRules(templates, path, guardIdempotent = true) { rule ->
-            resolveRulePath(rule.source) to resolveRulePath(rule.target)
-        }
+    private fun resolveRedirectInternal(
+        templates: List<Template>,
+        path: String,
+        packageName: String,
+    ): String = remapByRules(templates, path, guardIdempotent = true, packageName) { rule, pkg ->
+        resolveRulePath(rule.source, pkg) to resolveRulePath(rule.target, pkg)
+    }
 
     /**
-     * 在所有模板的规则里找最匹配（from 最长、最具体）的一条做路径替换。
-     * 用「最长前缀优先」而不是「先定义先赢」，避免同一应用的宽规则压住窄规则。
+     * 在所有模板的规则里找最匹配的一条做路径替换。
+     *
+     * 两层次序，与框架的裁决一致：先按作用域（应用专属 > 全局），**第一个有命中的作用域
+     * 说了算**；同一层内再取 from 最长的一条，避免宽规则压住窄规则。旧实现直接跨作用域
+     * 取最长前缀，于是全局段的 /DCIM/Sub 会盖住应用段的 /DCIM——框架那边应用段先表态。
      */
     private fun remapByRules(
         templates: List<Template>,
         path: String,
         guardIdempotent: Boolean,
-        direction: (Template.RedirectRule) -> Pair<String, String>,
+        packageName: String,
+        direction: (Template.RedirectRule, String) -> Pair<String, String>,
     ): String {
         if (path.isEmpty()) return path
-        var bestFromLength = -1
-        var bestResult: String? = null
-        for (template in templates) {
-            val rules = template.redirectRules ?: continue
-            for (rule in rules) {
-                val (from, to) = direction(rule)
-                val mapped = remapPath(path, from, to, guardIdempotent) ?: continue
-                if (from.length > bestFromLength) {
-                    bestFromLength = from.length
-                    bestResult = mapped
+        for (scope in templates.scopedGroups()) {
+            var bestFromLength = -1
+            var bestResult: String? = null
+            for (template in scope) {
+                val rules = template.redirectRules ?: continue
+                for (rule in rules) {
+                    val (from, to) = direction(rule, packageName)
+                    val mapped = remapPath(path, from, to, guardIdempotent) ?: continue
+                    if (from.length > bestFromLength) {
+                        bestFromLength = from.length
+                        bestResult = mapped
+                    }
                 }
             }
+            if (bestResult != null) return bestResult
         }
-        return bestResult ?: path
+        return path
     }
 
     /**
@@ -577,12 +725,15 @@ class Templates(
      * 同样只使用该应用自己的模板。
      */
     fun reverseRedirect(path: String, packageName: String = ""): String =
-        reverseRedirect(getApplicableTemplates(packageName), path)
+        reverseRedirect(getApplicableTemplates(packageName), path, packageName)
 
-    private fun reverseRedirect(templates: List<Template>, path: String): String =
-        remapByRules(templates, path, guardIdempotent = false) { rule ->
-            resolveRulePath(rule.target) to resolveRulePath(rule.source)
-        }
+    private fun reverseRedirect(
+        templates: List<Template>,
+        path: String,
+        packageName: String = "",
+    ): String = remapByRules(templates, path, guardIdempotent = false, packageName) { rule, pkg ->
+        resolveRulePath(rule.target, pkg) to resolveRulePath(rule.source, pkg)
+    }
 
     /**
      * 预先算好该应用的反向重定向规则表（target → source，均已解析成绝对路径）。
@@ -592,13 +743,19 @@ class Templates(
      * 这里一次性算好，逐行只剩一次前缀比较。
      */
     fun reverseRedirectMappings(packageName: String): List<PathMapping> =
-        reverseRedirectMappings(getApplicableTemplates(packageName))
+        reverseRedirectMappings(getApplicableTemplates(packageName), packageName)
 
     /** 同上，直接复用已经取好的模板快照（热路径专用） */
-    fun reverseRedirectMappings(applicableTemplates: List<Template>): List<PathMapping> =
+    fun reverseRedirectMappings(
+        applicableTemplates: List<Template>,
+        packageName: String = "",
+    ): List<PathMapping> =
         applicableTemplates.flatMap { template ->
             template.redirectRules.orEmpty().map { rule ->
-                PathMapping(resolveRulePath(rule.target), resolveRulePath(rule.source))
+                PathMapping(
+                    resolveRulePath(rule.target, packageName),
+                    resolveRulePath(rule.source, packageName),
+                )
             }
         }
 
@@ -614,8 +771,9 @@ class Templates(
     fun reverseRedirectMappingsForDisplay(
         applicableTemplates: List<Template>,
         sandboxed: Boolean,
+        packageName: String = "",
     ): List<PathMapping> =
-        if (sandboxed) emptyList() else reverseRedirectMappings(applicableTemplates)
+        if (sandboxed) emptyList() else reverseRedirectMappings(applicableTemplates, packageName)
 }
 
 /**
