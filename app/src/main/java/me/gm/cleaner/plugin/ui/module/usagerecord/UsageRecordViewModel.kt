@@ -17,7 +17,9 @@
 package me.gm.cleaner.plugin.ui.module.usagerecord
 
 import android.app.Application
+import android.content.pm.PackageInfo
 import android.provider.MediaStore
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -25,6 +27,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,15 +39,24 @@ import me.gm.cleaner.plugin.dao.RootPreferences
 import me.gm.cleaner.plugin.ktx.getValue
 import me.gm.cleaner.plugin.ktx.setValue
 import me.gm.cleaner.plugin.ui.module.BinderViewModel
+import org.json.JSONObject
 import java.util.Calendar
 
 class UsageRecordViewModel(
     application: Application,
     private val binderViewModel: BinderViewModel,
 ) : AndroidViewModel(application) {
+    private val tag = "MPM/UsageRecordVM"
+
+    /** 模块侧有界存储状态（行数 / 字节 / 是否还在清理旧库）。 */
+    private val _storageState = MutableStateFlow(RecordStorageStatus())
+    val storageState: StateFlow<RecordStorageStatus> = _storageState.asStateFlow()
+
     private val _isSearchingFlow: MutableStateFlow<Boolean> = MutableStateFlow(false)
+    val isSearchingFlow: StateFlow<Boolean> = _isSearchingFlow.asStateFlow()
     var isSearching: Boolean by _isSearchingFlow
     private val _queryTextFlow: MutableStateFlow<String> = MutableStateFlow("")
+    val queryTextFlow: StateFlow<String> = _queryTextFlow.asStateFlow()
     var queryText: String by _queryTextFlow
     private val _selectedTimeFlow: MutableStateFlow<Long> =
         MutableStateFlow(System.currentTimeMillis())
@@ -93,26 +105,40 @@ class UsageRecordViewModel(
     private suspend inline fun queryRecord(
         start: Long, end: Long, operations: List<Int>
     ): List<MediaProviderRecord> = withContext(Dispatchers.IO) {
+        if (!binderViewModel.pingBinder()) {
+            Log.d(tag, "Skipping usage record query because module binder is unavailable")
+            return@withContext emptyList()
+        }
         val projection = operations.map { it.toString() }.toTypedArray()
         val selection = start.toString()
         val sortOrder = end.toString()
 
-        getApplication<Application>().contentResolver.query(
-            MediaStore.Images.Media.INTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            null,
-            sortOrder
-        )?.use { cursor ->
-            return@withContext MediaProviderRecord.convert(cursor)
+        runCatching {
+            getApplication<Application>().contentResolver.query(
+                MediaStore.Images.Media.INTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                sortOrder
+            )?.use { cursor ->
+                MediaProviderRecord.convert(cursor)
+            }
+        }.onFailure { throwable ->
+            Log.w(tag, "Usage record query failed, returning empty result", throwable)
+        }.getOrNull()?.let { records ->
+            return@withContext records
         }
         return@withContext emptyList()
     }
 
+    // Cache for package info to avoid repeated Binder calls (thread-safe)
+    private val packageInfoCache = java.util.concurrent.ConcurrentHashMap<String, PackageInfo?>()
+
     private suspend fun load(
         start: Long, end: Long,
         isHideQuery: Boolean, isHideInsert: Boolean, isHideDelete: Boolean
-    ): UsageRecordState {
+    ): UsageRecordState = withContext(Dispatchers.IO) {
+        refreshStorageInternal()
         val packageManager = getApplication<Application>().packageManager
         val operations = mutableListOf<Int>()
         if (!isHideQuery) {
@@ -124,26 +150,42 @@ class UsageRecordViewModel(
         if (!isHideDelete) {
             operations += OP_DELETE
         }
-        val records = mutableListOf<MediaProviderRecord>().also {
-            it += queryRecord(start, end, operations)
-        }.onEach {
-            val pi = binderViewModel.getPackageInfo(it.packageName) ?: return@onEach
-            it.packageInfo = pi
-            val ai = pi.applicationInfo
-            it.label = if (ai != null) {
-            packageManager.getApplicationLabel(ai).toString()
-            } else {
-              pi.packageName // 兜底使用包名
+        val records = queryRecord(start, end, operations).mapNotNull { record ->
+            // 注意：不能直接用 getOrPut —— ConcurrentHashMap 不允许 null 值，
+            // 而这里解析不到的包名（已卸载应用、root/shell 之类的调用方）会返回 null，
+            // 那样 putIfAbsent(key, null) 会抛 NPE 把整个页面崩掉（真机验证时复现过）。
+            val cached = packageInfoCache[record.packageName]
+            val pi = cached ?: run {
+                val resolved = runCatching {
+                    // Try local PackageManager first (faster than Binder)
+                    packageManager.getPackageInfo(record.packageName, 0)
+                }.getOrNull() ?: binderViewModel.getPackageInfo(record.packageName)
+                // 只缓存成功结果；解析失败不写缓存（避免 null 值，也避免反复走 Binder 时踩坑）
+                if (resolved != null) packageInfoCache[record.packageName] = resolved
+                resolved
             }
-        }.takeWhile {
-            it.packageInfo != null
+            if (pi != null) {
+                record.packageInfo = pi
+                record.label = packageManager.getApplicationLabel(pi.applicationInfo!!).toString()
+                record
+            } else null
         }
-        return UsageRecordState.Done(records)
+        UsageRecordState.Done(records)
     }
 
     private val isHideQueryFlow: StateFlow<Boolean> = RootPreferences.isHideQueryFlowable.asFlow()
     private val isHideInsertFlow: StateFlow<Boolean> = RootPreferences.isHideInsertFlowable.asFlow()
     private val isHideDeleteFlow: StateFlow<Boolean> = RootPreferences.isHideDeleteFlowable.asFlow()
+
+    /** 拉取一次存储状态；跨进程调用在 BinderViewModel 里已经切到 IO 线程。 */
+    private suspend fun refreshStorageInternal() {
+        _storageState.value = RecordStorageStatus.parse(binderViewModel.recordStorageStatus())
+    }
+
+    /** 供界面定时刷新存储状态（维护任务回收旧库期间状态会变化）。 */
+    fun refreshStorage() {
+        viewModelScope.launch { refreshStorageInternal() }
+    }
 
     fun reload() {
         _recordsFlow.value = UsageRecordState.Loading
@@ -158,21 +200,27 @@ class UsageRecordViewModel(
         }
     }
 
-    init {
-        viewModelScope.launch {
-            combine(
-                _selectedTimeFlow,
-                isHideQueryFlow,
-                isHideInsertFlow,
-                isHideDeleteFlow,
-            ) { selectedTime, isHideQuery, isHideInsert, isHideDelete ->
-                _recordsFlow.value = UsageRecordState.Loading
-                val (start, end) = calculateSelectedTime(selectedTime)
-                load(start, end, isHideQuery, isHideInsert, isHideDelete)
-            }.collect {
-                _recordsFlow.value = it
-            }
+    // Listen to filter preferences changes and reload data automatically
+    private var filterPreferencesJob = viewModelScope.launch {
+        combine(
+            isHideQueryFlow,
+            isHideInsertFlow,
+            isHideDeleteFlow,
+            _selectedTimeFlow,
+        ) { isHideQuery, isHideInsert, isHideDelete, selectedTime ->
+            val (start, end) = calculateSelectedTime(selectedTime)
+            load(start, end, isHideQuery, isHideInsert, isHideDelete)
+        }.collect {
+            _recordsFlow.value = it
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        // Clear package info cache to free memory
+        packageInfoCache.clear()
+        // Cancel filter preferences job
+        filterPreferencesJob.cancel()
     }
 
     companion object {
@@ -190,4 +238,34 @@ class UsageRecordViewModel(
 sealed class UsageRecordState {
     data object Loading : UsageRecordState()
     data class Done(val list: List<MediaProviderRecord>) : UsageRecordState()
+}
+
+/**
+ * 用量记录有界存储的状态快照。
+ *
+ * 来自模块进程 RecordWriter.statusJson：
+ * state / rows / bytes / wal_bytes / legacy / dropped。
+ * 解析失败或模块未激活时退化为 state=error，界面据此提示「存储暂不可用」。
+ */
+data class RecordStorageStatus(
+    val state: String = "starting",
+    val rows: Long = 0,
+    val bytes: Long = 0,
+    val walBytes: Long = 0,
+    val legacy: Boolean = false,
+    val dropped: Long = 0,
+) {
+    companion object {
+        fun parse(json: String?): RecordStorageStatus = runCatching {
+            val obj = JSONObject(json ?: "")
+            RecordStorageStatus(
+                state = obj.optString("state", "error"),
+                rows = obj.optLong("rows", 0),
+                bytes = obj.optLong("bytes", 0),
+                walBytes = obj.optLong("wal_bytes", 0),
+                legacy = obj.optBoolean("legacy", false),
+                dropped = obj.optLong("dropped", 0),
+            )
+        }.getOrElse { RecordStorageStatus(state = "error") }
+    }
 }

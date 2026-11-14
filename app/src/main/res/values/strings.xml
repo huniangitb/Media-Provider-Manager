@@ -3,6 +3,7 @@
     <string name="app_name">Media Provider Manager</string>
     <string name="description">An Xposed module intended to prevent media storage abuse.</string>
 
+    <!-- Drawer -->
     <string name="start_destination_key" translatable="false">start_destination</string>
     <string name="module">Module</string>
     <string name="app_management">App Management</string>
@@ -12,16 +13,22 @@
     <string name="audio">Audio</string>
     <string name="downloads">Downloads</string>
     <string name="files">Files</string>
+    <string name="image">Image</string>
     <string name="images">Images</string>
     <string name="video">Video</string>
-    <string name="playground">Playground</string>
     <string name="about">About</string>
 
-    <string name="guide_active">Activate the module in the Xposed framework and restart the system to use this feature.</string>
+    <!-- Module -->
+    <string name="guide_active">Activate the module in the Xposed framework, then restart this app and scoped apps to apply changes.</string>
     <string name="not_active">NOT ACTIVE</string>
     <string name="restart_system">Restart the system to upgrade the module</string>
     <string name="active">ACTIVATED</string>
+    <string name="active_pending_scope_restart">ACTIVATED, RESTART SCOPE</string>
+    <string name="loading">Loading…</string>
     <string name="enabled_rule_count">%d rule(s) enabled</string>
+    <string name="query_times">%d recorded queries in retained history</string>
+    <string name="insert_times">%d recorded insert attempts in retained history</string>
+    <string name="delete_times">%d recorded delete attempts in retained history</string>
     <string name="delimiter">,\ </string>
     <string name="app_info">App info</string>
     <string name="queried_at">Queried at\ </string>
@@ -32,6 +39,7 @@
     <string name="add_to_existing_template_title">Add to existing template: %s</string>
     <string name="remove_from_template">Remove this app from the template</string>
 
+    <!-- Menu -->
     <string name="search">Search</string>
     <string name="view">View</string>
     <string name="sort_key" translatable="false">sort</string>
@@ -66,67 +74,60 @@
     <string name="span_count_key" translatable="false">span_count</string>
     <string name="playback_speed_key" translatable="false">playback_speed</string>
 
+    <!-- Settings -->
     <string name="global_header">GLOBAL</string>
     <string name="reject_nonstandard_dir_key" translatable="false">reject_nonstandard_dir</string>
     <string name="reject_nonstandard_dir_title">Reject creating non-standard directory</string>
     <string name="reject_nonstandard_dir_summary">System apps in AOSP never create non-standard directories, but some manufacturers changed this behavior.</string>
     <string name="usage_record_key" translatable="false">usage_record</string>
     <string name="usage_record_title" translatable="false">@string/usage_record</string>
-    <string name="usage_record_summary">Save usage records to the database. No new data will appear in the usage record page if you turned off.</string>
+    <string name="usage_record_summary">Keeps at most 7 days and 5,000 groups. Queries are grouped within one minute and keep one bounded detail sample (up to 8 KiB). Turning this off discards pending records; filtering and background cleanup continue.</string>
+    <string name="query_rate_limit_title">Query rate breaker</string>
+    <string name="query_rate_limit_summary">An app that queries media far faster than normal keeps its filtering but skips recording, then resumes automatically after a cooldown. Stops one broken app from overheating the device through this module.</string>
+    <string name="query_rate_limit_value_title">Query limit per minute</string>
+    <string name="query_rate_limit_value_summary">Apps that stay below this rate are unaffected. Turning the breaker off removes the limit entirely.</string>
+    <string name="query_rate_limit_value">%1$d / min</string>
+    <string name="query_rate_limit_dialog_title">Queries allowed per minute</string>
+    <string name="query_rate_limit_dialog_label">Limit</string>
+    <string name="query_rate_limit_dialog_hint">Allowed range 30–60000. An app that crosses this rate keeps filtering but skips recording for 30 seconds.</string>
     <string name="scoped_header">SCOPED</string>
     <string name="template_management_key" translatable="false">template_management</string>
     <string name="template_management_title">Template management</string>
+    <string name="template_management_local_title">Local template management</string>
     <string name="applied_app_count">Applied to %d app(s)</string>
     <string name="create_template_title">Create template</string>
     <string name="edit_template_title">Edit template</string>
     <string name="template_name_key" translatable="false">template_name</string>
     <string name="template_name_title">Template name</string>
     <string name="template_name_not_unique">The template name is not unique.</string>
-    
-    <string name="enable_sandbox_key" translatable="false">enable_sandbox</string>
-    <string name="enable_sandbox_title">Enable Sandbox Mode</string>
-    <string name="enable_sandbox_summary">Block all media records and files creation by default. Exempt paths can be configured below.</string>
-    <string name="exempt_path_key" translatable="false">exempt_path</string>
-    <string name="exempt_path_title">Exempt path (Allow)</string>
-    <string name="exempt_path_dialog_title">Edit exempt paths</string>
-
-    <string name="path_config_title">Path Configuration</string>
-    
-    <string name="redirect_rules_key" translatable="false">redirect_rules</string>
-    <string name="redirect_rules_title">Redirection rules</string>
-    <string name="redirect_rules_dialog_title">Edit redirections</string>
-    <string name="redirect_rules_summary">%d rule(s) configured</string>
-    <string name="add_redirect_rule">Add a redirection rule</string>
-    <string name="edit_redirect_rule">Edit redirection rule</string>
-    <string name="source_path_title">Source path (Original)</string>
-    <string name="target_path_title">Target path (Redirect to)</string>
-    <string name="source_path_hint">e.g. /storage/emulated/0/Tencent/QQ/</string>
-    <string name="target_path_hint">Actual location to store files</string>
-    
-    <string name="redirect_path_key" translatable="false">redirect_path</string>
-    <string name="redirect_path_title">Redirect to (Legacy)</string>
-    <string name="redirect_path_summary">Files will be actually stored in this directory</string>
-
-    <string name="read_only_path_key" translatable="false">read_only_path</string>
-    <string name="read_only_path_title">Read-only paths (Block writes)</string>
-    <string name="read_only_path_dialog_title">Edit read-only paths</string>
-
-    <string name="filter_path_key" translatable="false">filter_path</string>
-    <string name="filter_path_title">Filter path (Block/Hide)</string>
-    <string name="filter_path_dialog_title">Edit filter paths</string>
-    
     <string name="hook_operation_key" translatable="false">hook_operation</string>
     <string name="hook_operation_title">Hook operation</string>
+    <string name="hook_operation_query_label">Query</string>
+    <string name="hook_operation_insert_label">Insert</string>
     <string name="hook_operation_query" translatable="false">query</string>
     <string name="hook_operation_insert" translatable="false">insert</string>
     <string name="apply_to_app_key" translatable="false">apply_to_app</string>
     <string name="apply_to_app_title">Apply to app</string>
-
+    <string name="permitted_media_types_key" translatable="false">permitted_media_types</string>
+    <string name="permitted_media_types_title">Permitted media types</string>
+    <string name="media_type_playlist" translatable="false">4</string>
+    <string name="media_type_subtitle" translatable="false">5</string>
+    <string name="media_type_audio" translatable="false">2</string>
+    <string name="media_type_video" translatable="false">3</string>
+    <string name="media_type_image" translatable="false">1</string>
+    <string name="media_type_document" translatable="false">6</string>
+    <string name="media_type_none" translatable="false">0</string>
+    <string name="media_type_playlist_label">Playlist</string>
+    <string name="media_type_subtitle_label">Subtitle</string>
+    <string name="media_type_document_label">Document</string>
+    <string name="media_type_none_label">None</string>
+    <string name="filter_path_key" translatable="false">filter_path</string>
+    <string name="filter_path_title">Filter path</string>
     <string name="add_path">Add a path</string>
     <string name="save">Save</string>
-    <string name="not_set">Not set</string>
     <string name="quit_without_save">Changes aren\'t saved yet, are you sure you want to quit?</string>
 
+    <!-- Media Store -->
     <string name="today">Today</string>
     <string name="yesterday">Yesterday</string>
     <string name="rationale_shouldShowRationale">App needs read external storage permission to visit media files created by other apps.</string>
@@ -136,38 +137,161 @@
         Please revoke the permission in app info manually.</string>
     <string name="unsupported_delete_in_bulk">Delete in bulk through the media store is not possible on Android Q.</string>
 
-    <string name="playground_header">Here are some experiments on media storage,
-        through which you can learn about media storage and test module functions.</string>
-    <string name="no_wifi">No wifi transport yet. Would you like to start the experiment which will consume your data?</string>
-    <string name="start">START</string>
+    <!-- Backup and Restore -->
+    <string name="backup_restore_header">Backup &amp; Restore</string>
+    <string name="backup_key" translatable="false">backup</string>
+    <string name="restore_key" translatable="false">restore</string>
+    <string name="backup_title">Backup rules to clipboard</string>
+    <string name="restore_title">Restore rules from clipboard</string>
+    <string name="backup_ok">Rules backed up to clipboard</string>
+    <string name="backup_fail_empty">Backup failed: no valid rules</string>
+    <string name="restore_ok">Rules restored successfully</string>
+    <string name="restore_fail_invalid">Restore failed: no valid JSON rules in clipboard</string>
+    <string name="about_load_error">Failed to load README: %s</string>
+    <string name="open_drawer">Open navigation drawer</string>
+    <string name="back">Back</string>
+    <string name="confirm">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="retry">Retry</string>
+    <string name="sort">Sort</string>
+    <string name="filter">Filter</string>
+    <string name="hide_system_apps">Hide system apps</string>
+    <string name="module_version">Module v%d</string>
+    <string name="module_activated">Module activated. Restart affected apps to apply changes.</string>
+    <string name="restart_scope_hint">Module activated in framework. Restart scoped apps (e.g. Media Module) to apply.</string>
+    <string name="no_apps_found">No apps found</string>
+    <string name="no_usage_records_found">No usage records found</string>
+    <string name="no_templates">No templates yet</string>
+    <string name="all_apps">All apps</string>
+    <string name="apps_selected_count">%d app(s) selected</string>
+    <string name="template_save_validation">Please provide a name and select at least one operation</string>
+    <string name="template_name_exists">Template name already exists</string>
+    <string name="template_no_app_warning">This template is not bound to any app, so its rules will not take effect. Create templates from the app detail page instead.</string>
+    <string name="redirect_source_invalid">Source can\'t be the storage root — that would redirect every app\'s files.</string>
+    <string name="save_template_failed">Failed to save. Module may be inactive.</string>
+    <string name="template_saved">Template saved</string>
+    <string name="template_save_button">Save</string>
+    <string name="create_new_template">Create new template</string>
+    <string name="add_to_template">Add to template</string>
+    <string name="applied_templates_count">Applied Templates (%d)</string>
+    <string name="template_count">%d template(s)</string>
+    <string name="template_rule_count">%d rule(s)</string>
+    <string name="app_sandbox_state_explicit">Sandbox: Enabled by app template</string>
+    <string name="app_sandbox_state_inherited">Sandbox: Inherited from GLOBAL</string>
+    <string name="app_sandbox_state_disabled">Sandbox: Off by the app template</string>
+    <string name="app_injection_disabled_notice">Injector turned this app OFF, so its rules do not apply.</string>
+    <string name="app_system_global_skipped_notice">SKIP_SYSTEM_APPS is on, so global templates do not apply to this system app.</string>
+    <string name="app_list_unavailable">Can\'t load the app list</string>
+    <string name="app_list_unavailable_hint">The list came back empty. Check that the module is active for this app, then retry.</string>
+    <string name="app_list_no_module_hint">Not connected to the module. Activate the module for this app, then retry.</string>
+    <string name="empty_search_hint">Try another keyword or refresh the list.</string>
+    <string name="delete_template_title">Delete template</string>
+    <string name="delete_template_message">Delete template "%1$s"?</string>
 
-    <string name="playground_title_insert">Insert</string>
-    <string name="unsplash_download_manager_title">Get 10 random pictures from Unsplash through the download manager</string>
-    <string name="unsplash_download_manager_summary">Downloading files through the download manager does not require storage permissions,
-        and the downloaded files are attributed to the requesting app,
-        which means the app can access the files without storage permissions.\nYou can revoke the storage permission of this app,
-        click Start, then switch to the Images page and uncheck the checkbox in the more options to see if you can see the downloaded image.</string>
-    <string name="unsplash_insert_title">Insert 10 random pictures from Unsplash through the media store</string>
-    <string name="unsplash_insert_summary">It is similar to using the download manager.
-        The main distinction is that the contributor of the images is different,
-        which can be seen in the usage record.</string>
-
-    <string name="playground_title_intercept">Intercept</string>
-    <string name="intercept_insert_title">Intercept insert</string>
-    <string name="intercept_insert_summary">First write the interception rule. Find this application in the App Management page,
-        click Create template, remove Query from Hook operation, and turn on Sandbox mode.
-        Click Start can add this rule directly.\nThen click Start of experiment 2 and switch to the Images page to see if you can see the image.
-        Finally open Pictures/MPM/ with a file manager to see if you can see the image.</string>
-    <string name="intercept_download_manager_title">Intercept download manager</string>
-    <string name="intercept_download_manager_summary">Sometimes apps save the file first and then notify the media store.
-        In this case, we can only intercept the recording of the media file by the media store,
-        but not the saving of the file. \nFirst write interception rule.
-        The rule is almost the same as the one in the previous experiment,
-        except that Apply to app is changed to Downloads and Media Storage.
-        Click Start can add this rule directly.\nThen click Start of experiment 1 and switch to the Images page to see if you can see the image.
-        Finally open Pictures/MPM/ with a file manager to see if you can see the image.</string>
-    <string name="intercept_query_title">Intercept query</string>
-    <string name="intercept_query_summary">First write the interception rule. Find this application in the App Management page,
-        click Create template, remove Insert from Hook operation, and turn on Sandbox mode.
-        Click Start can add this rule directly.\nThen switch to the Images page and the Files page to see if you can see the image.</string>
+    <!-- Remote Config -->
+    <string name="remote_config_title">Remote Config</string>
+    <string name="remote_connection_status">Connection Status</string>
+    <string name="remote_pulling">Pulling…</string>
+    <string name="remote_retrying">Retrying…</string>
+    <string name="remote_connected">Connected</string>
+    <string name="remote_disconnected">Disconnected</string>
+    <string name="remote_last_pull">Last Pull</string>
+    <string name="remote_templates">Templates</string>
+    <string name="remote_debug_logs">Debug Logs</string>
+    <string name="remote_retry">Retry</string>
+    <string name="remote_retry_active">Active (every 5s)</string>
+    <string name="remote_error">Error</string>
+    <string name="remote_pull_now">Pull Now</string>
+    <string name="remote_templates_section">Remote Templates (Read Only)</string>
+    <string name="remote_templates_pulled">%d template(s) pulled from injector</string>
+    <string name="remote_no_templates">No templates from remote</string>
+    <string name="remote_no_connection">No connection</string>
+    <string name="remote_debug_log">Debug Log</string>
+    <string name="remote_log_entries">%d entries</string>
+    <string name="remote_no_logs">(no logs)</string>
+    <string name="remote_never">Never</string>
+    <string name="remote_template_operations">Operations: %s</string>
+    <string name="remote_template_apps">Apps: %s</string>
+    <string name="remote_template_filter_paths">Filter paths: %s</string>
+    <string name="remote_template_readonly_paths">Read-only paths: %s</string>
+    <string name="remote_template_redirects">Redirects: %d rule(s)</string>
+    <string name="remote_template_source">Source: %s</string>
+    <string name="remote_template_sandbox">Sandbox: Enabled</string>
+    <string name="remote_template_sandbox_inherited">Sandbox: Inherited from GLOBAL</string>
+    <string name="remote_template_sandbox_disabled">Sandbox: Disabled</string>
+    <string name="remote_template_not_injected">Not injected</string>
+    <string name="remote_template_injected_only">Injected apps only</string>
+    <string name="remote_template_all_apps">All applications</string>
+    <string name="remote_template_redirect_item">%1$s → %2$s</string>
+    <string name="remote_template_redirect_resolved">↳ %s</string>
+    <string name="remote_template_allow_paths">Allow paths: %s</string>
+    <string name="remote_diagnostic">Diagnostic</string>
+    <string name="remote_subscribe_status">Subscribe status</string>
+    <string name="remote_label">remote</string>
+    <string name="template_scope_global">global</string>
+    <string name="template_scope_passive">passive</string>
+    <string name="enable_sandbox_title">Sandbox Mode</string>
+    <string name="enable_sandbox_summary">Block all media types when enabled, only paths in allow paths are exempt</string>
+    <string name="read_only_path_title">Read-Only Paths</string>
+    <string name="allow_path_title">Allow Paths</string>
+    <string name="allow_path_summary">Files under these paths bypass media type restrictions</string>
+    <string name="redirect_rules_title">Redirect Rules</string>
+    <string name="add_redirect_rule">Add rule</string>
+    <string name="remote_subscription">Subscription</string>
+    <string name="remote_subscription_active">Active (auto-push)</string>
+    <string name="remote_subscribed">Auto-subscribed</string>
+    <string name="settings_remote_config">Remote Config</string>
+    <string name="settings_remote_config_summary">View remote pulled config &amp; connection status</string>
+    <string name="remote_copy_logs">Copy logs</string>
+    <string name="remote_logs_copied">Logs copied to clipboard</string>
+    <string name="remote_auto_sync_title">Remote Auto Sync</string>
+    <string name="remote_auto_sync_summary">Automatically sync remote config via subscription. When off, use "Pull Now" to update manually.</string>
+    <string name="remote_auto_sync_state">Auto Sync</string>
+    <string name="remote_auto_sync_on">Enabled</string>
+    <string name="remote_auto_sync_off">Disabled (manual pull)</string>
+    <string name="sync_global_inject_title">Follow global inject</string>
+    <string name="sync_global_inject_summary">When Fuse-Proxy turns on global inject, apply it to every app. Turn this off to let each template keep its own setting.</string>
+    <string name="scan_redirect_title">New files show up in the gallery at once</string>
+    <string name="scan_redirect_summary">Scan the real file when an app scans a redirected path, so new photos and videos appear without waiting for the app to find them.</string>
+    <string name="scan_query_status_title">Redirect service</string>
+    <string name="scan_query_status_summary">One background service decides path redirects. If it cannot be reached, local rules take over and nothing stops working.</string>
+    <string name="scan_query_status_available">Available</string>
+    <string name="scan_query_status_degraded">Degraded (%1$d s)</string>
+    <string name="scan_query_status_unknown">Unknown</string>
+    <string name="fuse_event_scan_title">Rescan after write</string>
+    <string name="fuse_event_scan_summary">Rescan as soon as a file is written, so new files reach the gallery sooner.</string>
+    <string name="fuse_event_status_title">Rescan service</string>
+    <string name="fuse_event_status_summary">Write events received and rescans done. Without the service, only this speed-up is missing.</string>
+    <string name="fuse_event_status_connected">Connected (%1$d rescans)</string>
+    <string name="fuse_event_status_waiting">Waiting for daemon (%1$d rescans)</string>
+    <string name="fuse_event_status_off">Disabled</string>
+    <string name="fuse_event_status_unknown">Unknown</string>
+    <string name="usage_counts_hint">Counts come from retained usage records (up to 7 days). Recording may have been off or cleared, so they are not complete totals.</string>
+    <string name="record_policy_summary">Keeps up to 7 days, 5,000 groups and a 64 MiB log database after legacy cleanup. This list shows the latest 500 groups. Diagnostic samples are not a complete audit.</string>
+    <string name="record_clear_explanation">Hide all saved history immediately and reclaim its storage gradually in the background. Old history will not be imported again. Media files and filtering rules are not deleted.</string>
+    <string name="record_clear_error">Could not clear records. Please try again.</string>
+    <string name="record_storage_rows">%1$d groups</string>
+    <string name="record_storage_bytes">%1$s on disk</string>
+    <string name="record_storage_legacy_cleanup">reclaiming legacy log</string>
+    <string name="record_storage_dropped">%1$d dropped</string>
+    <string name="record_storage_starting">Preparing bounded record storage…</string>
+    <string name="record_storage_maintenance">Reclaiming old diagnostic records in small background batches. File size will decrease gradually.</string>
+    <string name="record_storage_low_space">Low free space: record writes and cleanup are paused.</string>
+    <string name="record_storage_busy">Waiting for history readers before writing or reclaiming more space.</string>
+    <string name="record_storage_reusable">Old space can be reused; this legacy database format cannot shrink incrementally.</string>
+    <string name="record_storage_error">Record storage is temporarily unavailable. Filtering rules still apply.</string>
+    <string name="record_legacy_summary">Legacy summary: details and interception state were not retained.</string>
+    <string name="record_event_count">%1$d recorded calls</string>
+    <string name="record_query_sample">Queries grouped by app, media collection and filter state within one minute; details come from one auxiliary query sample and do not reproduce every returned result.</string>
+    <string name="record_filter_applied">Filtering was applied; unsampled results may differ.</string>
+    <string name="record_no_details">Call metadata only; details were not collected.</string>
+    <string name="record_sample_time">Sample taken at %1$s</string>
+    <string name="record_details_truncated">Details limited to 16 items / 8 KiB; long paths may be shortened and cannot be copied.</string>
+    <string name="record_details_truncated_short">details truncated</string>
+    <string name="saving">Saving…</string>
+    <string name="unsaved_changes">Unsaved changes</string>
+    <string name="discard">Discard</string>
+    <string name="template_missing">This template was deleted. Return to the template list and create it again.</string>
+    <string name="path_invisible_warning">Check invisible characters: %1$s</string>
+    <string name="path_picker_failed">Cannot resolve this folder. Choose a folder on local storage and try again.</string>
 </resources>

@@ -1,11 +1,31 @@
 -allowaccessmodification
 -overloadaggressively
 
+-keep class me.gm.cleaner.plugin.dao.MediaProviderRecordDatabase_Impl {
+    <init>();
+}
+
 -keepclassmembers class me.gm.cleaner.plugin.util.FlowableSharedPreferences {
     private final android.content.SharedPreferences$OnSharedPreferenceChangeListener listener;
 }
 
 -keep class me.gm.cleaner.plugin.xposed.XposedInit {
+    *;
+}
+
+# libxposed API —— 保留模块入口类
+-dontwarn io.github.libxposed.annotation.**
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
+    public <init>();
+}
+
+# JNI 回调接口 —— 保留类与方法名，确保 nsp_bridge.c 中 FindClass/GetMethodID 能定位
+-keep class me.gm.cleaner.plugin.xposed.OnConfigUpdateListener {
+    *;
+}
+
+-keep class me.gm.cleaner.plugin.xposed.OnFuseEventListener {
     *;
 }
 

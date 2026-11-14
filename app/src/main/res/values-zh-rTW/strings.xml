@@ -3,6 +3,7 @@
     <string name="app_name">媒體儲存空間管理</string>
     <string name="description">防止媒體儲存濫用</string>
 
+    <!-- 側欄 -->
     <string name="module">模組</string>
     <string name="app_management">應用管理</string>
     <string name="usage_record">使用記錄</string>
@@ -11,16 +12,22 @@
     <string name="audio">音訊</string>
     <string name="downloads">下載</string>
     <string name="files">檔案</string>
+    <string name="image">圖片</string>
     <string name="images">圖片</string>
     <string name="video">影片</string>
-    <string name="playground">實驗</string>
     <string name="about">關於</string>
 
-    <string name="guide_active">在 Xposed 框架中啟動模組並重啟系統才能使用此功能</string>
+    <!-- 模組 -->
+    <string name="guide_active">請在 Xposed 框架中啟動模組，並重啟本應用及作用域應用以生效。</string>
     <string name="not_active">未啟動</string>
     <string name="restart_system">重啟系統以升級模組</string>
-    <string name="active">已啟動</string>
+    <string name="active">已啟動並生效</string>
+    <string name="active_pending_scope_restart">已啟動，待重啟作用域</string>
+    <string name="loading">載入中…</string>
     <string name="enabled_rule_count">已啟用 %d 條規則</string>
+    <string name="query_times">保留記錄中查詢 %d 次</string>
+    <string name="insert_times">保留記錄中嘗試插入 %d 次</string>
+    <string name="delete_times">保留記錄中嘗試刪除 %d 次</string>
     <string name="delimiter">、</string>
     <string name="app_info">應用訊息</string>
     <string name="queried_at">查詢於\ </string>
@@ -31,6 +38,7 @@
     <string name="add_to_existing_template_title">添加到已有模板：%s</string>
     <string name="remove_from_template">從模板中移除此應用</string>
 
+    <!-- 菜單 -->
     <string name="search">搜尋</string>
     <string name="view">檢視</string>
     <string name="sort_title">排序方式</string>
@@ -56,51 +64,46 @@
     <string name="menu_sort_by_size_title">大小</string>
     <string name="scan_external_storage">掃描外部儲存空間中的所有文件</string>
 
+    <!-- 設置 -->
     <string name="global_header">全域性</string>
     <string name="reject_nonstandard_dir_title">禁止建立不規範資料夾</string>
     <string name="reject_nonstandard_dir_summary">在 AOSP 中系統應用不會建立非標準資料夾，但是一些裝置生產商修改了這一行為。</string>
-    <string name="usage_record_summary">將使用記錄儲存到資料庫。關閉後使用記錄頁面將不會再出現新的資料。</string>
+    <string name="usage_record_summary">最多保留 7 天、5000 組。查詢在一分鐘內歸併計數，僅保留一次明細採樣（最多 8 KiB）。關閉會捨棄待儲存記錄，過濾和背景清理仍繼續。</string>
+    <string name="query_rate_limit_title">查詢頻率熔斷</string>
+    <string name="query_rate_limit_summary">對查詢媒體的頻率遠高於正常的應用程式仍依規則過濾，但略過記錄，冷卻後自動恢復。避免單一異常應用程式透過本模組拖垮裝置。</string>
+    <string name="query_rate_limit_value_title">每分鐘查詢上限</string>
+    <string name="query_rate_limit_value_summary">低於該頻率的應用程式不受影響。關閉熔斷即完全取消限制。</string>
+    <string name="query_rate_limit_value">%1$d 次/分</string>
+    <string name="query_rate_limit_dialog_title">每分鐘允許的查詢次數</string>
+    <string name="query_rate_limit_dialog_label">上限</string>
+    <string name="query_rate_limit_dialog_hint">允許範圍 30–60000。應用程式超過該頻率後仍然過濾，但略過記錄 30 秒。</string>
     <string name="scoped_header">作用域</string>
     <string name="template_management_title">模板管理</string>
+    <string name="template_management_local_title">本地模板管理</string>
     <string name="applied_app_count">應用到 %d 個應用</string>
+    <string name="template_count">%d 個模板</string>
+    <string name="template_rule_count">%d 條規則</string>
     <string name="create_template_title">建立模板</string>
     <string name="edit_template_title">編輯模板</string>
     <string name="template_name_title">模板名</string>
     <string name="template_name_not_unique">模板名不唯一</string>
     <string name="hook_operation_title">掛鉤操作</string>
+    <string name="hook_operation_query_label">查詢</string>
+    <string name="hook_operation_insert_label">插入</string>
     <string name="apply_to_app_title">應用到應用</string>
-
-    <string name="enable_sandbox_title">開啟沙盒攔截</string>
-    <string name="enable_sandbox_summary">開啟後，預設攔截該應用所有的媒體儲存記錄與檔案建立。可在下方配置豁免路徑。</string>
-    <string name="exempt_path_title">豁免路徑 (放行)</string>
-    <string name="exempt_path_dialog_title">編輯豁免路徑列表</string>
-
-    <string name="path_config_title">路徑配置</string>
-
-    <string name="redirect_rules_title">重定向規則</string>
-    <string name="redirect_rules_dialog_title">編輯重定向列表</string>
-    <string name="redirect_rules_summary">已配置 %d 條重定向規則</string>
-    <string name="add_redirect_rule">新增重定向規則</string>
-    <string name="edit_redirect_rule">編輯重定向規則</string>
-    <string name="source_path_title">原始路徑 (App 視角)</string>
-    <string name="target_path_title">目標路徑 (實際儲存位置)</string>
-    <string name="source_path_hint">例如：/storage/emulated/0/Tencent/QQ/</string>
-    <string name="target_path_hint">檔案實際存放的絕對路徑</string>
-
-    <string name="redirect_path_title">重定向至 (舊版)</string>
-    <string name="redirect_path_summary">匹配的檔案將被實際儲存到此目錄</string>
-
-    <string name="read_only_path_title">唯讀路徑 (阻止寫入)</string>
-    <string name="read_only_path_dialog_title">編輯唯讀路徑列表</string>
-
-    <string name="filter_path_title">過濾路徑 (攔截/隱藏)</string>
-    <string name="filter_path_dialog_title">編輯過濾路徑列表</string>
-
+    <string name="permitted_media_types_title">允許的媒體型別</string>
+    <string name="media_type_playlist_label">播放列表</string>
+    <string name="media_type_subtitle_label">字幕</string>
+    <string name="media_type_document_label">文件</string>
+    <string name="media_type_none_label">無</string>
+    <string name="filter_path_title">過濾路徑</string>
     <string name="add_path">新增路徑</string>
     <string name="save">儲存</string>
-    <string name="not_set">未設定</string>
     <string name="quit_without_save">更改未儲存，您確定要退出嗎？</string>
+    <string name="delete_template_title">刪除模板</string>
+    <string name="delete_template_message">確定刪除模板「%1$s」嗎？</string>
 
+    <!-- 媒體儲存 -->
     <string name="today">今天</string>
     <string name="yesterday">昨天</string>
     <string name="rationale_shouldShowRationale">訪問其它應用建立的媒體檔案需要讀取外部儲存空間許可權</string>
@@ -108,21 +111,126 @@
     <string name="revoke_self_permission">只顯示自己的媒體檔案需要撤銷應用的讀取外部儲存空間許可權，請在應用訊息中手動撤銷</string>
     <string name="unsupported_delete_in_bulk">安卓 Q 的媒體儲存不支援批次刪除</string>
 
-    <string name="playground_header">這裡有一些關於媒體儲存的實驗，您可以透過它們瞭解媒體儲存和測試模組功能。</string>
-    <string name="no_wifi">當前沒有連線到 wifi 網路，此實驗將會消耗您的資料流量，是否繼續？</string>
-    <string name="start">開始</string>
+    <!-- 備份與還原 -->
+    <string name="backup_restore_header">備份與還原</string>
+    <string name="backup_title">備份規則到剪貼簿</string>
+    <string name="restore_title">從剪貼簿還原規則</string>
+    <string name="backup_ok">已備份規則到剪貼簿</string>
+    <string name="backup_fail_empty">備份失敗：沒有有效的規則</string>
+    <string name="restore_ok">規則還原成功</string>
+    <string name="restore_fail_invalid">還原失敗：剪貼簿中沒有有效的 JSON 規則</string>
+    <string name="about_load_error">載入 README 失敗：%s</string>
+    <string name="hide_system_apps">隱藏系統應用</string>
+    <string name="module_activated">模組已啟動，請重啟對應作用域以生效。</string>
+    <string name="restart_scope_hint">已在框架中啟動模組，請重啟作用域應用（如：媒體儲存設備）以生效。</string>
 
-    <string name="playground_title_insert">插入</string>
-    <string name="unsplash_download_manager_title">透過下載管理程式下載 10 張來自 Unsplash 的隨機圖片</string>
-    <string name="unsplash_download_manager_summary">透過下載管理程式下載檔案無需儲存許可權，且下載的檔案歸因於發起請求的應用（應用訪問這些檔案無需儲存許可權）。\n您可以撤銷本應用的儲存許可權，點選開始，然後切換到圖片頁面並取消工具欄更多選項中的勾選，觀察是否能看到下載的圖片。</string>
-    <string name="unsplash_insert_title">透過媒體儲存插入 10 張來自 Unsplash 的隨機圖片</string>
-    <string name="unsplash_insert_summary">效果與使用下載管理程序相似，主要區別在於插入圖片的應用不同（使用記錄中可以看到）。</string>
-
-    <string name="playground_title_intercept">攔截</string>
-    <string name="intercept_insert_title">攔截插入</string>
-    <string name="intercept_insert_summary">首先編寫攔截規則。在應用管理中找到本應用，點擊創建模板，掛鉤操作去掉查詢，並開啟沙盒攔截。點擊開始可以快速添加此規則。\n然後點擊實驗二的開始，切換到圖片頁面，觀察是否能看到圖片。最後用檔案管理器打開 Pictures/MPM/，觀察是否能看到圖片。</string>
-    <string name="intercept_download_manager_title">攔截下載管理程序</string>
-    <string name="intercept_download_manager_summary">有時應用會先保存文件，然後再通知媒體儲存。在這種情況下，我們只能攔截媒體儲存對媒體檔案的紀錄，而無法阻止保存文件。\n首先編寫攔截規則。規則與上一個實驗大致相同，只是應用到應用改為下載管理程序和媒體儲存設備。點擊開始可以快速添加此規則。\n然後點擊實驗一的開始，切換到圖片頁面，觀察是否能看到圖片。最後用檔案管理器打開 Pictures/MPM/，觀察是否能看到圖片。</string>
-    <string name="intercept_query_title">攔截查詢</string>
-    <string name="intercept_query_summary">首先編寫攔截規則。在應用管理中找到本應用，點擊創建模板，掛鉤操作去掉插入，并開啟沙盒攔截。點擊開始可以快速添加此規則。\n然後切換到圖片頁面與文件頁面，觀察是否能看到圖片。</string>
+    <!-- 遠端設定 -->
+    <string name="remote_config_title">遠端設定</string>
+    <string name="remote_connection_status">連線狀態</string>
+    <string name="remote_pulling">拉取中…</string>
+    <string name="remote_retrying">重試中…</string>
+    <string name="remote_connected">已連線</string>
+    <string name="remote_disconnected">未連線</string>
+    <string name="remote_last_pull">上次拉取</string>
+    <string name="remote_templates">範本</string>
+    <string name="remote_debug_logs">偵錯日誌</string>
+    <string name="remote_retry">重試</string>
+    <string name="remote_retry_active">活躍中（每5秒）</string>
+    <string name="remote_error">錯誤</string>
+    <string name="remote_pull_now">立即拉取</string>
+    <string name="remote_templates_section">遠端範本（唯讀）</string>
+    <string name="remote_templates_pulled">從注入器拉取 %d 個範本</string>
+    <string name="remote_no_templates">遠端沒有範本</string>
+    <string name="remote_no_connection">無連線</string>
+    <string name="remote_debug_log">偵錯日誌</string>
+    <string name="remote_log_entries">%d 條</string>
+    <string name="remote_no_logs">（無日誌）</string>
+    <string name="remote_never">從未</string>
+    <string name="remote_template_operations">操作：%s</string>
+    <string name="remote_template_apps">應用：%s</string>
+    <string name="remote_template_filter_paths">過濾路徑：%s</string>
+    <string name="remote_template_readonly_paths">唯讀路徑：%s</string>
+    <string name="remote_template_redirects">重新導向：%d 條規則</string>
+    <string name="remote_template_source">來源：%s</string>
+    <string name="remote_template_sandbox">沙盒：已啟用</string>
+    <string name="app_sandbox_state_disabled">沙盒：已關閉</string>
+    <string name="remote_template_sandbox_inherited">沙盒：繼承全域</string>
+    <string name="remote_template_sandbox_disabled">沙盒：已關閉</string>
+    <string name="save_template_failed">儲存失敗，模組可能未啟用</string>
+    <string name="template_saved">模板已儲存</string>
+    <string name="template_save_button">儲存</string>
+    <string name="remote_template_injected_only">僅已注入應用</string>
+    <string name="remote_template_all_apps">所有應用</string>
+    <string name="remote_template_redirect_item">%1$s → %2$s</string>
+    <string name="remote_template_redirect_resolved">↳ %s</string>
+    <string name="remote_template_allow_paths">放行路徑：%s</string>
+    <string name="remote_diagnostic">診斷</string>
+    <string name="remote_subscribe_status">訂閱狀態</string>
+    <string name="remote_label">遠端</string>
+    <string name="template_scope_global">全局</string>
+    <string name="template_scope_passive">被動</string>
+    <string name="enable_sandbox_title">沙盒模式</string>
+    <string name="enable_sandbox_summary">啟用時拒絕所有媒體類型，僅放行路徑中的檔案可存取</string>
+    <string name="read_only_path_title">唯讀路徑</string>
+    <string name="allow_path_title">放行路徑</string>
+    <string name="allow_path_summary">這些路徑下的檔案不受媒體類型限制</string>
+    <string name="redirect_rules_title">重新導向規則</string>
+    <string name="add_redirect_rule">添加規則</string>
+    <string name="remote_subscription">訂閱</string>
+    <string name="remote_subscription_active">活躍中（自動推送）</string>
+    <string name="remote_subscribed">已訂閱自動推送</string>
+    <string name="settings_remote_config">遠端設定</string>
+    <string name="settings_remote_config_summary">檢視遠端拉取的設定與連線狀態</string>
+    <string name="remote_copy_logs">複製日誌</string>
+    <string name="remote_logs_copied">日誌已複製到剪貼簿</string>
+    <string name="remote_auto_sync_title">遠端自動同步</string>
+    <string name="remote_auto_sync_summary">透過訂閱自動同步遠端設定。關閉後可隨時用「立即拉取」手動更新。</string>
+    <string name="remote_auto_sync_state">自動同步</string>
+    <string name="remote_auto_sync_on">已開啟</string>
+    <string name="remote_auto_sync_off">已關閉（手動拉取）</string>
+    <string name="scan_redirect_title">新檔案立即進相簿</string>
+    <string name="scan_redirect_summary">應用程式掃描被重新導向的路徑時改掃真實檔案，剛儲存的照片影片不必等應用程式自己發現。</string>
+    <string name="scan_query_status_title">重新導向服務</string>
+    <string name="scan_query_status_summary">由背景服務統一決定檔案路徑的重新導向。連不上時自動改用本機規則，功能照常。</string>
+    <string name="scan_query_status_available">可用</string>
+    <string name="scan_query_status_degraded">已降級（%1$d 秒）</string>
+    <string name="scan_query_status_unknown">未知</string>
+    <string name="fuse_event_scan_title">寫入後自動補掃</string>
+    <string name="fuse_event_scan_summary">檔案一寫入就補掃一次，剛存的檔案更快出現在相簿裡。</string>
+    <string name="fuse_event_status_title">補掃服務</string>
+    <string name="fuse_event_status_summary">已收到的寫入事件與補掃次數。服務不在時，只是少了這層加速。</string>
+    <string name="fuse_event_status_connected">已連線（補掃 %1$d 次）</string>
+    <string name="fuse_event_status_waiting">等待守護程序（補掃 %1$d 次）</string>
+    <string name="fuse_event_status_off">未啟用</string>
+    <string name="fuse_event_status_unknown">未知</string>
+    <string name="usage_counts_hint">次數來自保留期（最多 7 天）內的用量記錄。記錄可能被關閉或清空過，因此不是完整累計。</string>
+    <string name="record_policy_summary">最多保留 7 天、5000 組；舊庫回收後記錄庫不超過 64 MiB。清單顯示最近 500 組。採樣記錄不等於完整稽核。</string>
+    <string name="record_clear_explanation">立即隱藏全部歷史記錄，磁碟空間由背景分批回收；舊歷史不會再次匯入。不會刪除媒體檔案或過濾規則。</string>
+    <string name="record_clear_error">清空記錄失敗，請稍後重試。</string>
+    <string name="record_storage_rows">%1$d 組記錄</string>
+    <string name="record_storage_bytes">佔用 %1$s</string>
+    <string name="record_storage_legacy_cleanup">正在回收舊日誌</string>
+    <string name="record_storage_dropped">已捨棄 %1$d 條</string>
+    <string name="record_storage_starting">正在準備有容量限制的記錄儲存…</string>
+    <string name="record_storage_maintenance">正在背景分批回收舊記錄，檔案大小會逐步下降。</string>
+    <string name="record_storage_low_space">剩餘空間不足，記錄寫入和清理已暫停。</string>
+    <string name="record_storage_busy">正在等候讀取歷史記錄的操作結束，再繼續寫入和回收。</string>
+    <string name="record_storage_reusable">舊空間已可重用，但此舊庫格式不支援增量縮小檔案。</string>
+    <string name="record_storage_error">記錄儲存暫不可用，過濾規則仍然生效。</string>
+    <string name="record_legacy_summary">舊版摘要：未保留明細和攔截狀態。</string>
+    <string name="record_event_count">已記錄 %1$d 次呼叫</string>
+    <string name="record_query_sample">依應用程式、媒體集合和過濾狀態在一分鐘內歸併；明細來自一次輔助查詢採樣，不等同於每次呼叫實際傳回的結果。</string>
+    <string name="record_filter_applied">已套用過濾規則，未採樣的結果可能不同。</string>
+    <string name="record_no_details">僅記錄呼叫資訊，未採集明細。</string>
+    <string name="record_sample_time">明細採樣於 %1$s</string>
+    <string name="record_details_truncated">明細限制為 16 項 / 8 KiB；長路徑可能縮短，已停用複製。</string>
+    <string name="record_details_truncated_short">明細已截斷</string>
+    <string name="saving">儲存中…</string>
+    <string name="unsaved_changes">有未儲存的變更</string>
+    <string name="discard">放棄變更</string>
+    <string name="template_missing">此模板已被刪除，請返回模板清單重新建立。</string>
+    <string name="path_invisible_warning">路徑含不可見字元，實際為：%1$s</string>
+    <string name="path_picker_failed">無法解析此資料夾，請選擇本機儲存中的目錄後重試。</string>
+    <string name="template_no_app_warning">此模板未綁定任何應用程式，規則不會生效。請從應用程式詳情頁建立模板。</string>
+    <string name="redirect_source_invalid">來源路徑不能是儲存根目錄，否則會把所有應用程式的檔案一起重新導向。</string>
 </resources>

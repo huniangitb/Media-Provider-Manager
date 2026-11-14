@@ -1,29 +1,39 @@
-apply plugin: 'com.android.application'
-apply plugin: 'kotlin-android'
-apply plugin: 'androidx.navigation.safeargs.kotlin'
-apply plugin: 'com.google.devtools.ksp'
-apply plugin: 'dagger.hilt.android.plugin'
+plugins {
+    alias libs.plugins.android.application
+    alias libs.plugins.devtools.ksp
+    alias libs.plugins.hilt.android
+    alias libs.plugins.kotlin.compose
+    alias libs.plugins.kotlin.serialization
+}
 
 def gitCommitCount = Integer.parseInt('git rev-list --count HEAD'.execute([], project.rootDir).text.trim())
-def sdk = 35
 
 android {
-    compileSdk 35
-    buildToolsVersion = '35.0.0'
- 
+    compileSdk = 36
+
     defaultConfig {
         applicationId 'me.gm.cleaner.plugin'
-        minSdk 30
-        targetSdk sdk
+        minSdk 29
+        targetSdk = 36
         versionCode gitCommitCount
-        versionName 'beta16'
+        versionName 'beta12'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         multiDexEnabled false
         resourceConfigurations += ['en', 'zh-rCN', 'zh-rTW']
     }
-    applicationVariants.all { variant ->
-        variant.outputs.all { output ->
-            outputFileName = "Media Provider Manager_${defaultConfig.versionName}-${variant.buildType.name}.apk"
+
+    signingConfigs {
+        release {
+            if (System.getenv("SIGNING_KEY_STORE")) {
+                storeFile file(System.getenv("SIGNING_KEY_STORE"))
+                storePassword System.getenv("SIGNING_KEY_STORE_PASSWORD")
+                keyAlias System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword System.getenv("SIGNING_KEY_PASSWORD")
+                v1SigningEnabled true
+                v2SigningEnabled true
+                enableV3Signing true
+                enableV4Signing true
+            }
         }
     }
     buildTypes {
@@ -31,6 +41,11 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (System.getenv("SIGNING_KEY_STORE")) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
         }
     }
     compileOptions {
@@ -39,69 +54,81 @@ android {
     }
     buildFeatures {
         aidl true
-        viewBinding true
-        buildConfig = true
+        buildConfig true
+        compose true
     }
     lint {
-        abortOnError = false
-        checkReleaseBuilds = false
+        checkDependencies true
+    }
+    testOptions {
+        unitTests {
+            // JVM 单测里 android.jar 的方法返回默认值而不是抛 "Stub!"：
+            // FileUtils 依赖 Environment.getExternalStorageDirectory() 退回默认存储根
+            returnDefaultValues = true
+        }
     }
     namespace 'me.gm.cleaner.plugin'
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17
+    externalNativeBuild {
+        cmake {
+            path "src/main/jni/CMakeLists.txt"
+            version "3.22.1"
+        }
     }
 }
 
 dependencies {
-    compileOnly 'de.robv.android.xposed:api:82'
-    implementation 'androidx.core:core-ktx:1.13.1'
-    implementation 'androidx.fragment:fragment-ktx:1.7.0'
-    def lifecycleVersion = '2.7.0'
-    implementation "androidx.lifecycle:lifecycle-livedata-ktx:$lifecycleVersion"
-    implementation "androidx.lifecycle:lifecycle-runtime-ktx:$lifecycleVersion"
-    implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:$lifecycleVersion"
-    def media3Version = '1.3.1'
-    implementation "androidx.media3:media3-exoplayer:$media3Version"
-    implementation "androidx.media3:media3-ui:$media3Version"
-    implementation "androidx.navigation:navigation-fragment-ktx:$rootProject.navigationVersion"
-    implementation "androidx.navigation:navigation-ui-ktx:$rootProject.navigationVersion"
-    implementation 'androidx.preference:preference-ktx:1.2.1'
-    implementation 'androidx.recyclerview:recyclerview:1.3.2'
-    implementation 'androidx.recyclerview:recyclerview-selection:1.1.0'
-    def roomVersion = '2.6.1'
-    annotationProcessor "androidx.room:room-compiler:$roomVersion"
-    ksp "androidx.room:room-compiler:$roomVersion"
-    implementation "androidx.room:room-ktx:$roomVersion"
-    implementation "androidx.room:room-runtime:$roomVersion"
-    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
-    implementation 'com.caverock:androidsvg:1.4'
-    def glideVersion = '4.16.0'
-    implementation "com.github.bumptech.glide:glide:$glideVersion"
-    ksp "com.github.bumptech.glide:ksp:$glideVersion"
-    implementation 'com.google.android.material:material:1.12.0'
-    implementation 'com.google.code.gson:gson:2.10.1'
-    implementation "com.google.dagger:hilt-android:$rootProject.hiltVersion"
-    ksp "com.google.dagger:hilt-android-compiler:$rootProject.hiltVersion"
-    def retrofitVersion = '2.9.0'
-    implementation "com.squareup.retrofit2:converter-gson:$retrofitVersion"
-    implementation "com.squareup.retrofit2:converter-scalars:$retrofitVersion"
-    implementation "com.squareup.retrofit2:retrofit:$retrofitVersion"
-    implementation 'dev.rikka.rikkax.recyclerview:recyclerview-ktx:1.3.2'
-    def markwonVersion = '4.6.2'
-    implementation "io.noties.markwon:core:$markwonVersion"
-    implementation "io.noties.markwon:ext-strikethrough:$markwonVersion"
-    implementation "io.noties.markwon:html:$markwonVersion"
-    implementation "io.noties.markwon:image:$markwonVersion"
-    def appIconLoaderVersion = '1.5.0'
-    implementation "me.zhanghai.android.appiconloader:appiconloader:$appIconLoaderVersion"
-    implementation "me.zhanghai.android.appiconloader:appiconloader-glide:$appIconLoaderVersion"
-    implementation 'me.zhanghai.android.fastscroll:library:1.3.0'
-    def kotlinxCoroutinesVersion = '1.8.0'
-    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:$kotlinxCoroutinesVersion"
-    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:$kotlinxCoroutinesVersion"
-    implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:4.3'
-    implementation project(':photoview')
-    implementation 'pl.droidsonroids.gif:android-gif-drawable:1.2.25'
+    compileOnly libs.libxposed.api
+    implementation libs.androidx.core.ktx
+    implementation libs.androidx.lifecycle.livedata.ktx
+    implementation libs.androidx.lifecycle.runtime.ktx
+    implementation libs.androidx.lifecycle.viewmodel.ktx
+    implementation libs.androidx.lifecycle.viewmodel.compose
+    implementation libs.androidx.lifecycle.runtime.compose
 
-    debugImplementation 'com.squareup.leakcanary:leakcanary-android:2.13'
+    // Compose
+    implementation platform(libs.androidx.compose.bom)
+    implementation libs.androidx.compose.ui
+    implementation libs.androidx.compose.ui.graphics
+    implementation libs.androidx.compose.ui.tooling.preview
+    implementation libs.androidx.compose.material3
+    implementation libs.androidx.compose.material.icons.extended
+    implementation libs.androidx.activity.compose
+    implementation libs.androidx.navigation.compose
+    implementation libs.androidx.hilt.navigation.compose
+    implementation libs.androidx.compose.runtime.livedata
+    implementation libs.accompanist.drawablepainter
+    implementation libs.accompanist.permissions
+    annotationProcessor libs.androidx.room.compiler
+    ksp libs.androidx.room.compiler
+    implementation libs.androidx.room.ktx
+    implementation libs.androidx.room.runtime
+    implementation libs.androidsvg
+    implementation libs.glide
+    ksp libs.glide.ksp
+    implementation libs.com.google.android.material
+    implementation libs.gson
+    implementation libs.hilt.android
+    ksp libs.hilt.android.compiler
+    implementation libs.retrofit
+    implementation libs.retrofit.converter.gson
+    implementation libs.retrofit.converter.scalars
+
+    implementation libs.markwon.core
+    implementation libs.markwon.ext.strikethrough
+    implementation libs.markwon.html
+    implementation libs.markwon.image.glide
+    implementation libs.appiconloader
+    implementation libs.appiconloader.glide
+
+    implementation libs.kotlinx.coroutines.android
+    implementation libs.kotlinx.coroutines.core
+    implementation libs.kotlinx.serialization.json
+    implementation libs.hiddenapibypass
+
+    testImplementation libs.junit
+    testImplementation libs.libxposed.api
+    // 单测里 org.json 是 android.jar 的桩（所有方法返回默认值），解析类测试需要真实现
+testImplementation 'org.json:json:20260814'
+
+    debugImplementation libs.leakcanary.android
 }

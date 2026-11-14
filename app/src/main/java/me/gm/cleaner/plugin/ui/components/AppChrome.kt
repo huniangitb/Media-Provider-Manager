@@ -1,0 +1,306 @@
+package me.gm.cleaner.plugin.ui.components
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.SystemClock
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import me.gm.cleaner.plugin.R
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TopLevelTopBar(
+    title: String,
+    onOpenDrawer: () -> Unit,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    TopAppBar(
+        title = { Text(title) },
+        modifier = modifier,
+        navigationIcon = {
+            IconButton(onClick = onOpenDrawer) {
+                Icon(
+                    imageVector = Icons.Default.Menu,
+                    contentDescription = stringResource(R.string.open_drawer),
+                )
+            }
+        },
+        actions = actions,
+    )
+}
+
+/** 顶栏返回键的点击节流窗口（毫秒）。 */
+private const val BACK_CLICK_THROTTLE_MS = 300L
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SecondaryTopBar(
+    title: String,
+    onNavigateBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    // 300ms 节流，避免连点返回触发多次导航。
+    // 不能用「一次点击后永久置位」的标志：页面在返回前弹确认框（例如模板编辑器的
+    // 未保存确认）时导航会被取消，标志一旦置位返回键就再也不响应了。
+    var lastBackClick by remember { mutableLongStateOf(0L) }
+
+    TopAppBar(
+        title = { Text(title) },
+        modifier = modifier,
+        navigationIcon = {
+            IconButton(
+                onClick = {
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastBackClick >= BACK_CLICK_THROTTLE_MS) {
+                        lastBackClick = now
+                        onNavigateBack()
+                    }
+                }
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.back),
+                )
+            }
+        },
+        actions = actions,
+    )
+}
+
+@Composable
+fun SectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    supporting: String? = null,
+) {
+    Column(
+        modifier = modifier.padding(horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (!supporting.isNullOrBlank()) {
+            Text(
+                text = supporting,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+fun PreferenceGroup(
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(vertical = 4.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(contentPadding),
+            content = content,
+        )
+    }
+}
+
+@Composable
+fun StatusBadge(
+    text: String,
+    icon: ImageVector,
+    tone: StatusBadgeTone,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    val (containerColor, contentColor) = when (tone) {
+        StatusBadgeTone.Positive -> MaterialTheme.colorScheme.primaryContainer to
+            MaterialTheme.colorScheme.onPrimaryContainer
+        StatusBadgeTone.Warning -> MaterialTheme.colorScheme.tertiaryContainer to
+            MaterialTheme.colorScheme.onTertiaryContainer
+        StatusBadgeTone.Negative -> MaterialTheme.colorScheme.errorContainer to
+            MaterialTheme.colorScheme.onErrorContainer
+    }
+    
+    val content = @Composable {
+        androidx.compose.foundation.layout.Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+    
+    if (onClick != null) {
+        Surface(
+            modifier = modifier,
+            onClick = onClick,
+            color = containerColor,
+            contentColor = contentColor,
+            shape = MaterialTheme.shapes.large,
+        ) {
+            content()
+        }
+    } else {
+        Surface(
+            modifier = modifier,
+            color = containerColor,
+            contentColor = contentColor,
+            shape = MaterialTheme.shapes.large,
+        ) {
+            content()
+        }
+    }
+}
+
+enum class StatusBadgeTone {
+    Positive,
+    Warning,
+    Negative,
+}
+
+@Composable
+fun EmptyStateCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    action: (@Composable () -> Unit)? = null,
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp),
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            action?.invoke()
+        }
+    }
+}
+
+/**
+ * A composable that displays an app icon from a PackageInfo.
+ * Falls back to a default icon if the package info is null or icon loading fails.
+ *
+ * @param packageInfo The PackageInfo to load the icon from, can be null
+ * @param modifier The modifier to apply to the icon
+ * @param fallbackIcon The icon to show when package info is null or icon loading fails
+ */
+@Composable
+fun AppIcon(
+    packageInfo: android.content.pm.PackageInfo?,
+    modifier: Modifier = Modifier,
+    fallbackIcon: ImageVector = Icons.Default.Info,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val icon = remember(packageInfo?.packageName) {
+        runCatching {
+            packageInfo?.applicationInfo?.loadIcon(context.packageManager)
+        }.getOrNull()
+    }
+
+    if (icon != null) {
+        val bitmap = remember(icon) {
+            android.graphics.Bitmap.createBitmap(
+                icon.intrinsicWidth.coerceAtLeast(1),
+                icon.intrinsicHeight.coerceAtLeast(1),
+                android.graphics.Bitmap.Config.ARGB_8888,
+            ).also { bitmap ->
+                icon.setBounds(0, 0, bitmap.width, bitmap.height)
+                icon.draw(android.graphics.Canvas(bitmap))
+            }
+        }
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.graphics.painter.BitmapPainter(bitmap.asImageBitmap()),
+            contentDescription = null,
+            modifier = modifier,
+        )
+    } else {
+        Icon(
+            imageVector = fallbackIcon,
+            contentDescription = null,
+            modifier = modifier,
+        )
+    }
+}
