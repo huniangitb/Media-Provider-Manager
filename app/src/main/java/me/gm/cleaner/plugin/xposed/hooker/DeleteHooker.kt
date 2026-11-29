@@ -30,13 +30,17 @@ import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_DELETE
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.InvokerCache
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
 import java.lang.reflect.InvocationTargetException
 
-class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
+class DeleteHooker(
+    private val services: ServiceHolder,
+    override val invokers: InvokerCache,
+) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
         if (chain.isFuseThread || chain.isSystemCallingPackage) {
@@ -93,6 +97,8 @@ class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         }
         val templates = service.ruleSp.templates
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
+        // 预编译规则集：批量删除时逐行只剩已编译匹配器
+        val applicableRules = templates.ruleSnapshot(applicableTemplates, callingPkg)
         val recording = service.recordingEnabled
         if (applicableTemplates.isEmpty() && !recording) {
             return chain.proceed()
@@ -170,18 +176,26 @@ class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker
                                 userWhere?.let { putString(QUERY_ARG_SQL_SELECTION, it) }
                                 userWhereArgs?.let { putStringArray(QUERY_ARG_SQL_SELECTION_ARGS, it) }
                             }
-                            val qbQuery = qb.javaClass.getDeclaredMethod("query", Any::class.java, Array<String>::class.java, Bundle::class.java, CancellationSignal::class.java)
-                            qbQuery.isAccessible = true
-                            qbQuery.invoke(qb, helper, projection, deleteQueryArgs, null)
+                            // 不能按精确签名 getDeclaredMethod：Android 16 起 query 的首参是 DatabaseHelper
+                            // （不是 Object），精确匹配会抛 NoSuchMethodException，让整段删除检查被静默跳过。
+                            // 与 QueryHooker 一致，按名 + 参数个数解析真实方法，再走 ORIGIN 调用。
+                            val qbQuery = findMethodsUp(qb.javaClass, "query")
+                                .firstOrNull { it.parameterCount == 4 }
+                                ?: throw NoSuchMethodException("query(4 params) not found on " + qb.javaClass.name)
+                            invokers.invokeOrigin(qbQuery, qb, helper, projection, deleteQueryArgs, null)
                         }
 
                         Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> {
                             val getWritableDb = helper.javaClass.getDeclaredMethod("getWritableDatabase")
                             getWritableDb.isAccessible = true
                             val db = getWritableDb.invoke(helper)
-                            val qbQuery = qb.javaClass.getDeclaredMethod("query", Any::class.java, Array<String>::class.java, String::class.java, Array<String>::class.java, String::class.java, String::class.java, String::class.java, String::class.java, CancellationSignal::class.java)
-                            qbQuery.isAccessible = true
-                            qbQuery.invoke(qb, db, projection, userWhere, userWhereArgs, null, null, null, null, null)
+                            val qbQuery = findMethodsUp(qb.javaClass, "query")
+                                .firstOrNull { it.parameterCount == 9 }
+                                ?: throw NoSuchMethodException("query(9 params) not found on " + qb.javaClass.name)
+                            invokers.invokeOrigin(
+                                qbQuery, qb, db, projection, userWhere, userWhereArgs,
+                                null, null, null, null, null
+                            )
                         }
 
                         else -> throw UnsupportedOperationException()
@@ -214,8 +228,8 @@ class DeleteHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         // 只读路径检查：阻止删除 readOnlyPaths 中的文件。
         // 批量删除时这里会逐行匹配：先廉价判断「有没有任何只读规则」，没有就整段跳过。
         try {
-            val hasReadOnly = applicableTemplates.any { !it.readOnlyPaths.isNullOrEmpty() } &&
-                    data.any { d -> templates.isReadOnlyPath(applicableTemplates, d, callingPkg) }
+            val hasReadOnly = applicableRules.hasReadOnlyRules &&
+                    data.any { d -> applicableRules.isReadOnlyPath(d) }
             if (hasReadOnly) {
                 return 0
             }

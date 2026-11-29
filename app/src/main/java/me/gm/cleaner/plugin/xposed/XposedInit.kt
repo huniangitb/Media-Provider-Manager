@@ -48,6 +48,17 @@ class XposedInit : XposedModule() {
      */
     private val services = ServiceHolder { context -> createManagerService(context) }
 
+    /**
+     * 本 generation 的 ORIGIN 调用器缓存（key 是 Method，O(1) 取用）。
+     *
+     * 热路径（每次 query/insert/delete 拦截）原先都靠 Method.invoke 反射调用 MediaProvider
+     * 内部方法：每次都要过访问检查，而且对已 hook 的方法还会重新进入 hook 链。改成
+     * Invoker(Type.ORIGIN) 之后是直接调原始方法，语义与旧 Xposed 的
+     * XposedHelpers.callMethod 一致。缓存属于本 generation，热加载时在
+     * [onHotReloading] 里清空，避免旧 classloader 的 Method 被长期持有。
+     */
+    private val invokers = InvokerCache(this)
+
     /** hook id：热加载时靠它把旧 hook 原子替换成新代码的 hooker */
     private object HookIds {
         const val ATTACH_INFO = "attachInfo"
@@ -244,6 +255,8 @@ class XposedInit : XposedModule() {
             services.shutdown()
             mediaProviderHooksInstalled.set(false)
             installedHandles.clear()
+            // 旧 generation 的 Method/Invoker 全部丢弃，新代码重新解析
+            invokers.clear()
             true
         } catch (t: Throwable) {
             L.e("onHotReloading failed, refusing the reload", t)
@@ -264,10 +277,10 @@ class XposedInit : XposedModule() {
             val id = handle.id ?: continue
             val hooker: XposedInterface.Hooker = when {
                 id == HookIds.ATTACH_INFO -> attachInfoHooker()
-                id.startsWith(HookIds.QUERY_INTERNAL) -> QueryHooker(services)
-                id.startsWith(HookIds.INSERT_FILE) -> InsertHooker(services)
-                id.startsWith(HookIds.DELETE_INTERNAL) -> DeleteHooker(services)
-                id.startsWith(HookIds.SCAN_CALL) -> ScanHooker(services)
+                id.startsWith(HookIds.QUERY_INTERNAL) -> QueryHooker(services, invokers)
+                id.startsWith(HookIds.INSERT_FILE) -> InsertHooker(services, invokers)
+                id.startsWith(HookIds.DELETE_INTERNAL) -> DeleteHooker(services, invokers)
+                id.startsWith(HookIds.SCAN_CALL) -> ScanHooker(services, invokers)
                 id == HookIds.FILE_MKDIR || id == HookIds.FILE_MKDIRS -> FileHooker()
                 else -> continue
             }
@@ -320,7 +333,7 @@ class XposedInit : XposedModule() {
                 for (method in c.declaredMethods) {
                     when (method.name) {
                         "queryInternal" -> if (isQueryInternalSignature(method.parameterTypes)) {
-                            if (tryHook(method, HookIds.QUERY_INTERNAL, QueryHooker(services))) {
+                            if (tryHook(method, HookIds.QUERY_INTERNAL, QueryHooker(services, invokers))) {
                                 hookedQuery++
                                 L.d("MediaProviderLoaded", "Hooked queryInternal: " + method.toGenericString())
                             }
@@ -329,7 +342,7 @@ class XposedInit : XposedModule() {
                         }
 
                         "insertFile" -> if (isInsertFileSignature(method.parameterTypes)) {
-                            if (tryHook(method, HookIds.INSERT_FILE, InsertHooker(services))) {
+                            if (tryHook(method, HookIds.INSERT_FILE, InsertHooker(services, invokers))) {
                                 hookedInsert++
                                 L.d("MediaProviderLoaded", "Hooked insertFile: " + method.toGenericString())
                             }
@@ -338,7 +351,7 @@ class XposedInit : XposedModule() {
                         }
 
                         "deleteInternal" -> if (isDeleteInternalSignature(method.parameterTypes)) {
-                            if (tryHook(method, HookIds.DELETE_INTERNAL, DeleteHooker(services))) {
+                            if (tryHook(method, HookIds.DELETE_INTERNAL, DeleteHooker(services, invokers))) {
                                 hookedDelete++
                                 L.d("MediaProviderLoaded", "Hooked deleteInternal: " + method.toGenericString())
                             }
@@ -352,7 +365,7 @@ class XposedInit : XposedModule() {
                         "call" -> if (method.declaringClass == ContentProvider::class.java) {
                             skippedScanCall++
                         } else if (isScanCallSignature(method.parameterTypes)) {
-                            if (tryHook(method, HookIds.SCAN_CALL, ScanHooker(services))) {
+                            if (tryHook(method, HookIds.SCAN_CALL, ScanHooker(services, invokers))) {
                                 hookedScanCall++
                                 L.d("MediaProviderLoaded", "Hooked call: " + method.toGenericString())
                             }
@@ -406,7 +419,7 @@ class XposedInit : XposedModule() {
                 Bundle::class.java,
             )
             call.isAccessible = true
-            installHook(call, HookIds.SCAN_CALL + "#base", ScanHooker(services))
+            installHook(call, HookIds.SCAN_CALL + "#base", ScanHooker(services, invokers))
             L.d("MediaProviderLoaded", "Hooked ContentProvider.call (fallback for scan_file)")
         } catch (t: Throwable) {
             L.e("MediaProviderLoaded", "ContentProvider.call fallback failed — scan rewrite disabled", t)

@@ -1,6 +1,7 @@
 package me.gm.cleaner.plugin.model
 
 import me.gm.cleaner.plugin.xposed.util.FileUtils
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 规则字符串的匹配语义，与框架侧 fw_rules.c 的判定保持一致。
@@ -11,6 +12,14 @@ import me.gm.cleaner.plugin.xposed.util.FileUtils
  * 前缀比较，模式规则会被当成一个不存在的目录：过滤、只读判定、重定向落点全都对不上。
  */
 internal object RulePattern {
+
+    // 模式规则在每次 insert/delete/query 匹配时都会走这里；同一条规则的配置串是固定的，
+    // 没有理由在每次拦截里重新拼正则、重新编译。键随规则（含 $package 展开）增长，仍有上限兜底。
+    private const val MAX_CACHE_SIZE = 1024
+    private val regexCache = ConcurrentHashMap<String, Regex>()
+
+    /** 配置整体替换时清空编译缓存；Regex 本身是纯函数结果，不清也不影响正确性。 */
+    fun clearCache() = regexCache.clear()
 
     /** 该规则串是否是模式（首字符 `?` 是存储根前缀，不算通配符） */
     fun isPattern(raw: String): Boolean {
@@ -35,6 +44,7 @@ internal object RulePattern {
      * 未闭合的 `[` 按字面量处理；其余字符转义。大小写不敏感，与 [FileUtils.contains] 一致。
      */
     fun toRegex(pattern: String): Regex {
+        regexCache[pattern]?.let { return it }
         val body = if (pattern.startsWith("?")) pattern.substring(1) else pattern
         val sb = StringBuilder()
         var i = 0
@@ -65,7 +75,10 @@ internal object RulePattern {
             }
             i++
         }
-        return Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        val compiled = Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        // 高速缓存命中率优先：溢出时直接返回本次编译结果，不整体清空让后续全部重新编译。
+        if (regexCache.size < MAX_CACHE_SIZE) regexCache[pattern] = compiled
+        return compiled
     }
 
     /**

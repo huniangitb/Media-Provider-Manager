@@ -28,6 +28,7 @@ import android.text.TextUtils
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.dao.MediaProviderOperation.Companion.OP_INSERT
 import me.gm.cleaner.plugin.dao.MediaProviderRecord
+import me.gm.cleaner.plugin.xposed.InvokerCache
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.util.L
@@ -36,7 +37,10 @@ import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
 import java.util.*
 
-class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
+class InsertHooker(
+    private val services: ServiceHolder,
+    override val invokers: InvokerCache,
+) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
         if (chain.isFuseThread || chain.isSystemCallingPackage) {
@@ -114,6 +118,9 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         val templates = service.ruleSp.templates
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
         val insertTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
+        // 预编译规则集：拦截判定 / 只读 / 重定向共用同一份，逐条路径只剩已编译的匹配器
+        val applicableRules = templates.ruleSnapshot(applicableTemplates, callingPkg)
+        val insertRules = templates.ruleSnapshot(insertTemplates, callingPkg)
         val recording = service.recordingEnabled
         // 快速放行：这个应用没有任何生效规则、且记录关闭时，连 ensureUniqueFileColumns 的
         // 反射链（6-8 次 findMethodUp + invoke）都不必跑 —— MediaProvider 自己会补这些列。
@@ -141,8 +148,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         }
 
         /** INTERCEPT */
-        val shouldIntercept = templates
-            .applyTemplates(insertTemplates, listOf(data), listOf(mimeType), callingPkg).first()
+        val shouldIntercept = insertRules.shouldIntercept(data, mimeType)
         if (shouldIntercept) {
             return null
         }
@@ -150,7 +156,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
         // 只读路径检查：若 data 在 readOnlyPaths 中则拒绝写入
         if (!data.isNullOrEmpty()) {
             try {
-                if (templates.isReadOnlyPath(applicableTemplates, data, callingPkg)) {
+                if (applicableRules.isReadOnlyPath(data)) {
                     return null
                 }
             } catch (_: Exception) {}
@@ -159,7 +165,7 @@ class InsertHooker(private val services: ServiceHolder) : XposedInterface.Hooker
             // 落盘方不会替我们建目录，目标父目录建不出来时保持原路径——
             // 让这次插入按原语义落盘，而不是悄悄写失败。
             try {
-                val redirectData = templates.resolveRedirect(applicableTemplates, data, callingPkg)
+                val redirectData = applicableRules.resolveRedirect(data)
                 when {
                     redirectData == data -> {}
                     NspFileUtils.ensureParentDir(redirectData) -> {

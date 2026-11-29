@@ -20,6 +20,7 @@ import android.net.Uri
 import android.os.Bundle
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.InvokerCache
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Optional
@@ -27,12 +28,34 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 interface MediaProviderHooker {
+    /**
+     * 本 generation 的 ORIGIN 调用器缓存（由 XposedInit 注入，见 [InvokerCache]）。
+     *
+     * 拦截器里对 MediaProvider 内部方法的每次调用都经由它：命中缓存后不再有反射解析，
+     * 而且是「直接调原始方法」，不会重新进入我们自己的 hook。
+     */
+    val invokers: InvokerCache
+
     companion object {
         private val isQueryBuilderResolved = AtomicReference<Boolean>(false)
 
+        /**
+         * getQueryBuilder 的解析结果：方法 + 调用它需要的形状信息。
+         *
+         * 原先每次调用都要读一遍 parameterTypes 再分派；这里把「怎么调」一次性算好，
+         * 之后热路径只剩一次 invoker 调用（没有反射解析，也没有 Method.invoke）。
+         */
+        class QueryBuilderPlan(
+            val method: Method,
+            val arity: Int,
+            /** 6 参重载末尾参数是 Optional 时传 Optional.empty，否则传 null */
+            val optionalLast: Boolean,
+            /** 4 参重载里 uri 是否排在第 2 个参数位置 */
+            val uriSecond: Boolean,
+        )
+
         @Volatile
-        var queryBuilderMethodInstance: Method? = null
-            private set
+        var queryBuilderPlan: QueryBuilderPlan? = null
 
         // ---- 反射结果缓存 ----------------------------------------------------
         // findMethodUp / findFieldUp / isFuseThread 都跑在每次拦截的热路径上（一次查询/插入
@@ -47,6 +70,7 @@ interface MediaProviderHooker {
         private val methodsUpCache = ConcurrentHashMap<Pair<Class<*>, String>, List<Method>>()
         private val fieldCache = ConcurrentHashMap<Pair<Class<*>, String>, Optional<Field>>()
         private val classCache = ConcurrentHashMap<Pair<ClassLoader?, String>, Class<*>>()
+        private val zeroArgMethodCache = ConcurrentHashMap<Pair<Class<*>, String>, Optional<Method>>()
 
         /**
          * 每线程 FUSE 探测结果。
@@ -56,6 +80,22 @@ interface MediaProviderHooker {
          * 所以每个线程探测一次就够。没有这个缓存时，每次拦截都要付一次反射静态调用。
          */
         private val fuseThreadState = ThreadLocal<Boolean?>()
+
+        /**
+         * 按名查 0 参方法，等价于 clazz.methods.firstOrNull { it.name == name && it.parameterCount == 0 }，
+         * 但结果（包括未命中）会被缓存。
+         *
+         * javaClass.methods 每次调用都会复制整个方法数组，而 callingUid 在每次 scan_file 都会走；
+         * 这里按具体类缓存，避免热路径上反复扫描 + 复制。
+         */
+        fun findZeroArgMethodQuiet(clazz: Class<*>, name: String): Method? {
+            val key = clazz to name
+            zeroArgMethodCache[key]?.let { return it.orElse(null) }
+            val found = clazz.methods.firstOrNull { it.name == name && it.parameterCount == 0 }
+            if (zeroArgMethodCache.size >= CACHE_LIMIT) zeroArgMethodCache.clear()
+            zeroArgMethodCache[key] = Optional.ofNullable(found)
+            return found
+        }
 
         /** 类查找缓存（FuseDaemon / DatabaseUtils 这类每个进程只加载一次） */
         fun findClassCached(name: String, loader: ClassLoader?): Class<*> {
@@ -171,7 +211,15 @@ interface MediaProviderHooker {
             }
 
             method?.isAccessible = true
-            queryBuilderMethodInstance = method
+            queryBuilderPlan = method?.let { m ->
+                val params = m.parameterTypes
+                QueryBuilderPlan(
+                    method = m,
+                    arity = params.size,
+                    optionalLast = params.size == 6 && params[5].name == "java.util.Optional",
+                    uriSecond = params.size == 4 && params[1] == Uri::class.java,
+                )
+            }
             if (method != null) {
                 dlog("Resolved getQueryBuilder: $method")
             } else {
@@ -195,18 +243,18 @@ interface MediaProviderHooker {
         honoredArgs: java.util.function.Consumer<String>
     ): Any? {
         resolveQueryBuilderMethod(thisObject)
-        val m = queryBuilderMethodInstance ?: return null
+        val plan = queryBuilderPlan ?: return null
+        val m = plan.method
 
         return try {
-            val params = m.parameterTypes
-            when (params.size) {
-                6 -> {
-                    val lastParam = if (params[5].name == "java.util.Optional") Optional.empty<Any>() else null
-                    m.invoke(thisObject, type, table, uri, query, honoredArgs, lastParam)
-                }
-                5 -> m.invoke(thisObject, type, table, uri, query, honoredArgs)
-                4 -> if (params[1] == Uri::class.java) m.invoke(thisObject, type, uri, table, query)
-                     else m.invoke(thisObject, type, table, uri, query)
+            when (plan.arity) {
+                6 -> invokers.invokeOrigin(
+                    m, thisObject, type, table, uri, query, honoredArgs,
+                    if (plan.optionalLast) Optional.empty<Any>() else null
+                )
+                5 -> invokers.invokeOrigin(m, thisObject, type, table, uri, query, honoredArgs)
+                4 -> if (plan.uriSecond) invokers.invokeOrigin(m, thisObject, type, uri, table, query)
+                     else invokers.invokeOrigin(m, thisObject, type, table, uri, query)
                 else -> null
             }
         } catch (t: Throwable) {
@@ -220,18 +268,18 @@ interface MediaProviderHooker {
         thisObject: Any, type: Int, match: Int, uri: Uri, extras: Bundle
     ): Any? {
         resolveQueryBuilderMethod(thisObject)
-        val m = queryBuilderMethodInstance ?: return null
+        val plan = queryBuilderPlan ?: return null
+        val m = plan.method
 
         return try {
-            val params = m.parameterTypes
-            when (params.size) {
-                6 -> {
-                    val lastParam = if (params[5].name == "java.util.Optional") Optional.empty<Any>() else null
-                    m.invoke(thisObject, type, match, uri, extras, null, lastParam)
-                }
-                5 -> m.invoke(thisObject, type, match, uri, extras, null)
-                4 -> if (params[1] == Uri::class.java) m.invoke(thisObject, type, uri, match, null)
-                     else m.invoke(thisObject, type, match, uri, null)
+            when (plan.arity) {
+                6 -> invokers.invokeOrigin(
+                    m, thisObject, type, match, uri, extras, null,
+                    if (plan.optionalLast) Optional.empty<Any>() else null
+                )
+                5 -> invokers.invokeOrigin(m, thisObject, type, match, uri, extras, null)
+                4 -> if (plan.uriSecond) invokers.invokeOrigin(m, thisObject, type, uri, match, null)
+                     else invokers.invokeOrigin(m, thisObject, type, match, uri, null)
                 else -> null
             }
         } catch (t: Throwable) {
@@ -314,7 +362,7 @@ interface MediaProviderHooker {
                     // 走缓存的查找：每次查询/插入都会解析调用包名
                     val getPackageName = findMethodUp(identity.javaClass, "getPackageName")
                         ?: return ""
-                    val pkg = getPackageName.invoke(identity) as String
+                    val pkg = invokers.invokeOrigin(getPackageName, identity) as String
                     // release 下 dlog 直接 return，但字符串拼接在调用点已经发生，这里短路掉
                     if (L.isDebug) dlog("callingPackage resolved: $pkg")
                     pkg
@@ -353,10 +401,9 @@ interface MediaProviderHooker {
                         findFieldUp(identity.javaClass, "uid")?.let {
                             return it.getInt(identity)
                         }
-                        identity.javaClass.methods.firstOrNull {
-                            it.name == "getUid" && it.parameterCount == 0
-                        }?.let {
-                            return it.invoke(identity) as? Int ?: -1
+                        // 0 参 getUid 的查找走缓存（未命中同样缓存），不再每次复制 methods 数组
+                        findZeroArgMethodQuiet(identity.javaClass, "getUid")?.let {
+                            return invokers.invokeOrigin(it, identity) as? Int ?: -1
                         }
                     }
                 }
@@ -376,7 +423,7 @@ interface MediaProviderHooker {
             val thisObj = thisObject ?: return false
             val method = findMethodUp(thisObj.javaClass, "isCallingPackageAllowedHidden")
                 ?: return false
-            return method.invoke(thisObj) as Boolean
+            return invokers.invokeOrigin(method, thisObj) as Boolean
         }
 
     fun XposedInterface.Chain.matchUri(uri: Uri, allowHidden: Boolean): Int {
@@ -385,6 +432,6 @@ interface MediaProviderHooker {
         val method = findMethodUp(
             thisObj.javaClass, "matchUri", Uri::class.java, java.lang.Boolean.TYPE
         ) ?: return -1
-        return method.invoke(thisObj, uri, allowHidden) as Int
+        return invokers.invokeOrigin(method, thisObj, uri, allowHidden) as Int
     }
 }

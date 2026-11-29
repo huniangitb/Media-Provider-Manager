@@ -23,6 +23,11 @@
 - 查询结果的反向重定向改为**预解析映射表**（`PathMapping`）：逐行改写只剩一次前缀比较，不再每行回头查模板缓存并重解析规则路径。
 - 无规则快速放行提前到解析之前：插入在调用 `ensureUniqueFileColumns`（6–8 次反射）之前、删除在「先查一遍要删哪些行」之前就直通，应用没有生效规则且未开记录时不再为模块付任何代价。
 - 日志清理：`QueryHooker` / `InsertHooker` 里调试期添加的逐次追踪日志（release 下 minLogLevel=ERROR 照样输出）删除或降级为 debug，且带参数的日志统一用 `if (L.isDebug)` 短路，避免 release 下白拼字符串。
+- 模式规则缓存：`RulePattern.toRegex` 对同一条模式只编译一次 `Regex`（带上限的 `ConcurrentHashMap`），热路径命中不再每次重新拼正则、重新编译；语义不变。
+- 规则判定去冗余：沙盒落点判定只解析一次落点（原来每个重定向目标都重跑一遍），变量引用检测先用 `'$' in` 短路正则。
+
+- **规则快照预编译**：一次拦截内过滤 / 只读 / 重定向 / 沙盒判定共用同一份预编译快照（作用域拆分、反向映射、去重落点、`QueryFilter` 结果），按「模板列表身份 + 调用包」缓存并限 256 条，热路径不再反复遍历模板、按包重算作用域。
+- **反射调用改走框架 Invoker**：热路径上的 `Method.invoke` 换成 libxposed `getInvoker(...).setType(ORIGIN)`（按 `Method` 缓存 + 负缓存 + 反射兜底，热更新时清理），覆盖调用方包名 / uid / `matchUri` / `getQueryBuilder` / `QueryBuilder.query` / `isCallingPackageAllowedHidden`；既省掉 JNI 反射分派，也不会让模块自己调自己、把规则跑两遍。
 
 ### 扫描路径改写（FUSE 联动 P2a）
 
@@ -114,6 +119,8 @@
 - hook 安装改为**先校验参数签名再挂载**，并保证 attach 幂等；无法识别的签名整体放弃（fail-open）并 dump 方法签名。
 - 解析期丢弃危险重定向规则（source 为 `/` 或 `?`、source == target），编辑器禁止把存储根设为 source。
 
+- Android 16 上按 `_id` 单条删除不生效：`SQLiteQueryBuilder.query` 在 R+ 的签名是 `(DatabaseHelper, ..., Bundle, CancellationSignal)`，原代码按 `Any::class.java` 找方法抛 `NoSuchMethodException` 后被吞掉，只读校验与用量记录整条链路静默跳过。改为按参数个数挑方法并经 `InvokerCache` 调用。
+
 ### 上游同步对照
 
 | 上游提交 | 内容 | 状态 |
@@ -131,6 +138,8 @@
 
 ### 验证
 
-- 单元测试 97 项（规则作用域 / 重定向 / 只读、查询过滤、熔断、记录缓冲与策略、路径揭示、模板编辑、工具类）。
+- 单元测试 271 项（规则作用域 / 重定向 / 只读、查询过滤、熔断、规则快照、Invoker 缓存、记录缓冲与策略、路径揭示、模板编辑、工具类）。
 - 真机（OPD2404 / Android 16 / KernelSU + LSPosed）回归：hook 安装 0 skipped、按应用过滤与重定向隔离、用量记录 v4 写入与界面、设置页熔断开关、熔断 trip/recover、用量记录页不再崩溃。
+- 真机性能对照（SM8650 / Android 16，LoadGen 六 bucket，A/B 配对复测）：无规则路径两组等同，带规则路径 p50 −10.2%、qps +1.7%，无回归；方法与数据见 [PERF-BENCH.md](PERF-BENCH.md)。
+- release 构建（R8 + `shrinkResources`）首次在真机验收：入口类、JNI 回调类与 `native*` 方法名未被混淆，`MainActivity` 冷启动正常，空规则 412 行 / 夹具 28 行与 debug 一致。
 - 已知未覆盖：Room 迁移的运行时校验（结构已用 KSP 期望 + sqlite3 全链路验证）、Android 10/11/12 与其它厂商 ROM 的实机回归。

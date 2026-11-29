@@ -34,6 +34,7 @@ import me.gm.cleaner.plugin.dao.MediaProviderRecord
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.recording.RecordPolicy
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.InvokerCache
 import me.gm.cleaner.plugin.xposed.ManagerService
 import me.gm.cleaner.plugin.xposed.ServiceHolder
 import me.gm.cleaner.plugin.xposed.util.FilteringCursor
@@ -41,7 +42,10 @@ import me.gm.cleaner.plugin.xposed.util.RedirectCursorWrapper
 import java.util.function.Consumer
 import java.util.function.Function
 
-class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
+class QueryHooker(
+    private val services: ServiceHolder,
+    override val invokers: InvokerCache,
+) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
         val isFuse = try { chain.isFuseThread } catch (t: Throwable) { L.e("QueryHooker", "isFuseThread threw", t); false }
@@ -101,17 +105,16 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         val templates = service.ruleSp.templates
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
         val scopedTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
+        // 预编译规则集：反向映射表与沙盒开关一次算好，逐行不再重复解析规则
+        val applicableRules = templates.ruleSnapshot(applicableTemplates, callingPkg)
+        val scopedRules = templates.ruleSnapshot(scopedTemplates, callingPkg)
         // 记录开关跟随记录写者：写者未就绪/不可写/被关掉时，查询不再为记录付出任何代价
         val shouldRecord = service.recordingEnabled && !lightweight
         // 反向重定向与 hook_operation 无关：insert-only 模板也可能有 redirect_rules，
         // 查询结果仍要把 target 路径映射回 source，否则应用会看到重定向后的真实路径。
         // 沙盒生效时不做改写：沙盒放行的行就是重定向落点上的真实文件，source 只有 MediaProvider
         // 认识，应用拿它去 stat / open 一定是 ENOENT（选图后报「图片不存在」即此）。
-        val redirectMappings = templates.reverseRedirectMappingsForDisplay(
-            applicableTemplates,
-            QueryFilter.isSandboxEffective(scopedTemplates),
-            callingPkg,
-        )
+        val redirectMappings = applicableRules.reverseMappingsForDisplay(scopedRules.sandboxActive)
         if (scopedTemplates.isEmpty() && !shouldRecord && redirectMappings.isEmpty()) {
             return chain.proceed()
         }
@@ -132,7 +135,7 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
         // 关键顺序：过滤条件必须在 getQueryBuilder / 分页之前合进 Bundle，
         // 这样 MediaProvider 的 LIMIT/OFFSET 作用在「已过滤」的结果集上，
         // 而不是像旧的 FilteredCursor 那样先分页再丢行（漏行、页长不足）。
-        val sqlFilter = QueryFilter.build(scopedTemplates, table)
+        val sqlFilter = templates.getQueryFilter(scopedTemplates, table)
         val unfilteredQuery = if (sqlFilter == null) query else Bundle(query)
         if (sqlFilter != null) {
             val merged = QueryFilter.merge(
@@ -407,7 +410,7 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
                     null
                 } else {
                     qbQuery.isAccessible = true
-                    qbQuery.invoke(qb, helper, projection, query, signal) as Cursor
+                    invokers.invokeOrigin(qbQuery, qb, helper, projection, query, signal) as Cursor
                 }
             }
 
@@ -445,8 +448,9 @@ class QueryHooker(private val services: ServiceHolder) : XposedInterface.Hooker,
                     null
                 } else {
                     qbQuery.isAccessible = true
-                    qbQuery.invoke(
-                        qb, db, projection, selection, selectionArgs, groupBy, having, sortOrder, limit, signal
+                    invokers.invokeOrigin(
+                        qbQuery, qb, db, projection, selection, selectionArgs,
+                        groupBy, having, sortOrder, limit, signal
                     ) as Cursor
                 }
             }

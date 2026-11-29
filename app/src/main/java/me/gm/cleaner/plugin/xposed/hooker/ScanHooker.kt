@@ -19,6 +19,7 @@ import android.content.ContentProvider
 import io.github.libxposed.api.XposedInterface
 import me.gm.cleaner.plugin.model.ScanTranslation
 import me.gm.cleaner.plugin.util.L
+import me.gm.cleaner.plugin.xposed.InvokerCache
 import me.gm.cleaner.plugin.xposed.ServiceHolder
 import java.io.File
 
@@ -38,7 +39,10 @@ import java.io.File
  * - 不改写系统调用方（MediaProvider 自己的扫描）：否则会自激；
  * - 不在 FUSE 线程上干活：那里是 daemon 的对应端，反查/反写有自锁风险。
  */
-class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, MediaProviderHooker {
+class ScanHooker(
+    private val services: ServiceHolder,
+    override val invokers: InvokerCache,
+) : XposedInterface.Hooker, MediaProviderHooker {
 
     companion object {
         /** [android.content.ContentProvider.call] 里触发媒体扫描的 method。 */
@@ -97,6 +101,8 @@ class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, 
         val templates = service.ruleSp.templates
         // 一次拦截只取一份快照：只读与重定向共用（等价于一次 LRU 命中，不再各查一次）
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
+        // 预编译规则集：只读与重定向共用同一份，规则匹配不再重复展开变量、编译正则
+        val applicableRules = templates.ruleSnapshot(applicableTemplates, callingPkg)
 
         // 先问 daemon（P2b）：规则含变量/通配/多层作用域，daemon 是唯一真相源。
         // 通道不可用/拥塞时退回本地规则；本地也没有规则就直接透传（连 stat 都不必做）。
@@ -115,8 +121,8 @@ class ScanHooker(private val services: ServiceHolder) : XposedInterface.Hooker, 
                 if (applicableTemplates.isEmpty()) {
                     return chain.proceed()
                 }
-                val readOnly = templates.isReadOnlyPath(applicableTemplates, original, callingPkg)
-                val translated = templates.resolveRedirect(applicableTemplates, original, callingPkg)
+                val readOnly = applicableRules.isReadOnlyPath(original)
+                val translated = applicableRules.resolveRedirect(original)
                 // 只在真正需要翻译时才做存在性检查（stat）：无规则/无命中时就省掉这次 IO
                 val targetExists = translated != original && !readOnly && File(translated).exists()
                 ScanTranslation.decide(original, translated, readOnly, targetExists).let {

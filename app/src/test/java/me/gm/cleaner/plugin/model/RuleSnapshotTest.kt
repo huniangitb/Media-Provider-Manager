@@ -1,0 +1,302 @@
+package me.gm.cleaner.plugin.model
+
+import me.gm.cleaner.plugin.xposed.hooker.MediaTables
+import me.gm.cleaner.plugin.xposed.hooker.QueryFilter
+import me.gm.cleaner.plugin.xposed.util.FileUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 规则快照（[Templates.ruleSnapshot]）的回归测试。
+ *
+ * 两件事：
+ * 1. 语义等价：预编译不能改变作用域优先级、沙盒、allow/RO、重定向与不支持规则的记录；
+ * 2. 缓存复用：同一份模板列表 + 同一个包名只编译一次（identity 不变），clearCache 之后重编。
+ *
+ * 全部走 String 重载与 [Templates.ruleSnapshot]，不加载依赖 libxposed 的 hooker 类。
+ */
+class RuleSnapshotTest {
+
+    /** 规则里的相对路径解析到外置存储根（单测环境退回 /storage/emulated/0） */
+    private val root: String = FileUtils.externalStorageDirPath
+
+    private fun load(json: String) = Templates(json.trimIndent())
+
+    // ------------------------------------------------------------ 缓存复用
+
+    @Test
+    fun snapshotIsReusedPerListIdentityAndPackage() {
+        val templates = load(SANDBOX)
+        val applicable = templates.getApplicableTemplates("com.app.a")
+
+        val first = templates.ruleSnapshot(applicable, "com.app.a")
+        assertSame(first, templates.ruleSnapshot(applicable, "com.app.a"))
+        // 包名参与变量展开：换包名就是另一份快照
+        assertNotSame(first, templates.ruleSnapshot(applicable, "com.app.b"))
+        // 内容相同但不是同一个列表对象：必须各自编译，不能共享缓存项
+        assertNotSame(first, templates.ruleSnapshot(applicable.toList(), "com.app.a"))
+    }
+
+    @Test
+    fun clearCacheDropsSnapshotAndPatternCache() {
+        val templates = load(SANDBOX)
+        val applicable = templates.getApplicableTemplates("com.app.a")
+        val before = templates.ruleSnapshot(applicable, "com.app.a")
+        val pattern = RulePattern.toRegex("/DCIM/*")
+
+        templates.clearCache()
+
+        assertNotSame(before, templates.ruleSnapshot(applicable, "com.app.a"))
+        // RulePattern 的正则缓存也要失效：规则更新后不能继续用旧编译结果
+        assertNotSame(pattern, RulePattern.toRegex("/DCIM/*"))
+    }
+
+    @Test
+    fun queryFilterIsCompiledOnceAndEqualsDirectBuild() {
+        val templates = load(SANDBOX)
+        val scoped = templates.getFilteredTemplates("query", "com.app.a")
+
+        val first = templates.getQueryFilter(scoped, MediaTables.FILES)
+        assertEquals(QueryFilter.build(scoped, MediaTables.FILES), first)
+        assertSame(first, templates.getQueryFilter(scoped, MediaTables.FILES))
+        // 沙盒开关与 QueryFilter 的口径同源
+        assertEquals(
+            QueryFilter.isSandboxEffective(scoped),
+            templates.ruleSnapshot(scoped, "com.app.a").sandboxActive,
+        )
+    }
+
+    @Test
+    fun emptyQueryFilterIsCached() {
+        val templates = load(PLAIN)
+        val scoped = templates.getFilteredTemplates("query", "com.app.a")
+
+        assertNull(templates.getQueryFilter(scoped, MediaTables.FILES))
+        assertNull(templates.getQueryFilter(scoped, MediaTables.FILES))
+    }
+
+    @Test
+    fun rebuildAfterClearCacheKeepsResults() {
+        val templates = load(SANDBOX)
+        val pkg = "com.app.a"
+        val data = listOf("$root/DCIM/a.jpg", "$root/Public/a.jpg")
+        val mime = listOf("image/jpeg", "image/jpeg")
+
+        val before = templates.applyTemplates(templates.getApplicableTemplates(pkg), data, mime, pkg)
+        templates.clearCache()
+
+        assertEquals(
+            before,
+            templates.applyTemplates(templates.getApplicableTemplates(pkg), data, mime, pkg),
+        )
+    }
+
+    // ------------------------------------------------------------ 语义等价
+
+    @Test
+    fun sandboxAndAllowPathsKeepTheirPriority() {
+        val templates = load(SANDBOX)
+        val pkg = "com.app.a"
+        val applicable = templates.getApplicableTemplates(pkg)
+        val snapshot = templates.ruleSnapshot(applicable, pkg)
+
+        assertTrue(snapshot.sandboxActive)
+        assertTrue(snapshot.shouldIntercept("$root/DCIM/a.jpg", "image/jpeg"))
+        assertFalse(snapshot.shouldIntercept("$root/Public/a.jpg", "image/jpeg"))
+        // 单行版与逐行版必须给出同一结果
+        assertEquals(
+            listOf(true, false),
+            templates.applyTemplates(
+                applicable,
+                listOf("$root/DCIM/a.jpg", "$root/Public/a.jpg"),
+                listOf("image/jpeg", "image/jpeg"),
+                pkg,
+            ),
+        )
+    }
+
+    @Test
+    fun redirectLandingIsNotSwallowedBySandbox() {
+        val templates = load(SANDBOX_REDIRECT)
+        val pkg = "com.app.a"
+        val snapshot = templates.ruleSnapshot(templates.getApplicableTemplates(pkg), pkg)
+
+        // 落点是磁盘上的真实目录：写入不被沙盒拦
+        assertFalse(snapshot.shouldIntercept("$root/Private/Cam/a.jpg", "image/jpeg"))
+        assertTrue(snapshot.shouldIntercept("$root/DCIM/other.jpg", "image/jpeg"))
+        assertEquals("$root/Private/Cam/a.jpg", snapshot.resolveRedirect("$root/DCIM/Cam/a.jpg"))
+    }
+
+    @Test
+    fun readOnlyKeepsScopePriorityAndAllowWins() {
+        val templates = load(RO_SCOPES)
+        val path = "$root/DCIM/a.jpg"
+
+        // 应用段写了 ALLOW：本应用可写；别的应用吃全局段的 RO
+        assertFalse(templates.isReadOnlyPath(path, "com.app.a"))
+        assertTrue(templates.isReadOnlyPath(path, "com.app.b"))
+        assertTrue(templates.isReadOnlyPath(path, ""))
+    }
+
+    @Test
+    fun readOnlyAlsoProtectsTheRedirectLanding() {
+        val templates = load(RO_REDIRECT)
+        val pkg = "com.app.a"
+
+        // RO 规则写在 source 上：落到 target 的那份文件同样受保护（反之亦然）
+        assertTrue(templates.isReadOnlyPath("$root/DCIM/Keep/a.jpg", pkg))
+        assertTrue(templates.isReadOnlyPath("$root/Private/Keep/a.jpg", pkg))
+    }
+
+    @Test
+    fun redirectMappingIsPrecomputedAndReused() {
+        val templates = load(RO_REDIRECT)
+        val pkg = "com.app.a"
+        val applicable = templates.getApplicableTemplates(pkg)
+
+        assertEquals(
+            listOf(PathMapping("$root/Private/Keep", "$root/DCIM/Keep")),
+            templates.reverseRedirectMappings(applicable, pkg),
+        )
+        // 展示映射与逐行改写共用同一份预编译表（同一实例）
+        assertSame(
+            templates.reverseRedirectMappings(applicable, pkg),
+            templates.reverseRedirectMappingsForDisplay(applicable, sandboxed = false, pkg),
+        )
+        assertTrue(templates.reverseRedirectMappingsForDisplay(applicable, sandboxed = true, pkg).isEmpty())
+        assertEquals("$root/DCIM/Keep/a.jpg", templates.reverseRedirect("$root/Private/Keep/a.jpg", pkg))
+    }
+
+    @Test
+    fun nestedRedirectIsIdempotent() {
+        val templates = load(NESTED_REDIRECT)
+        val pkg = "com.app.a"
+
+        assertEquals("$root/DCIM/A/B/x.jpg", templates.resolveRedirect("$root/DCIM/A/x.jpg", pkg))
+        // 已经在落点里的路径不再改写第二次
+        assertEquals("$root/DCIM/A/B/x.jpg", templates.resolveRedirect("$root/DCIM/A/B/x.jpg", pkg))
+    }
+
+    @Test
+    fun unsupportedRuleIsRecordedOnlyWhenEvaluated() {
+        val templates = load(UNSUPPORTED)
+        val pkg = "com.app.a"
+        val applicable = templates.getApplicableTemplates(pkg)
+
+        // 取模板不会记录：规则在被求值时才判为不支持
+        assertTrue(templates.unsupportedRules.isEmpty())
+        assertFalse(
+            templates.applyTemplates(applicable, listOf("$root/DCIM/a.jpg"), listOf("image/jpeg"), pkg).first(),
+        )
+        assertEquals(setOf(UNSUPPORTED_RULE), templates.unsupportedRules)
+    }
+
+    @Test
+    fun packageVariableIsResolvedNotUnsupported() {
+        val templates = load(PACKAGE_VAR)
+        val pkg = "com.app.a"
+        val applicable = templates.getApplicableTemplates(pkg)
+
+        assertTrue(
+            templates.applyTemplates(
+                applicable,
+                listOf("$root/com.app.a/Private/a.jpg"),
+                listOf("image/jpeg"),
+                pkg,
+            ).first(),
+        )
+        assertTrue(templates.unsupportedRules.isEmpty())
+    }
+
+    private companion object {
+        /** 段内自定义变量：管理端没有取值来源，只能判为不支持 */
+        const val UNSUPPORTED_RULE = "\$myvar/Private"
+
+        const val SANDBOX = """
+            [
+              {
+                "template_name": "sandbox",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "enable_sandbox": true,
+                "allow_paths": ["/Public"]
+              }
+            ]
+        """
+
+        const val PLAIN = """
+            [
+              {
+                "template_name": "plain",
+                "hook_operation": ["query"],
+                "apply_to_app": ["*"]
+              }
+            ]
+        """
+
+        const val SANDBOX_REDIRECT = """
+            [
+              {
+                "template_name": "sandbox",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "enable_sandbox": true,
+                "redirect_rules": [{"source": "/DCIM/Cam", "target": "/Private/Cam"}]
+              }
+            ]
+        """
+
+        const val RO_SCOPES = """
+            [
+              {
+                "template_name": "global-ro",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "read_only_path": ["/DCIM"]
+              },
+              {
+                "template_name": "app-allow",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["com.app.a"],
+                "allow_paths": ["/DCIM"]
+              }
+            ]
+        """
+
+        const val RO_REDIRECT = """
+            [
+              {
+                "template_name": "ro-redirect",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "read_only_path": ["/DCIM/Keep"],
+                "redirect_rules": [{"source": "/DCIM/Keep", "target": "/Private/Keep"}]
+              }
+            ]
+        """
+
+        const val NESTED_REDIRECT = """
+            [
+              {
+                "template_name": "nested",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "redirect_rules": [{"source": "/DCIM/A", "target": "/DCIM/A/B"}]
+              }
+            ]
+        """
+
+        val UNSUPPORTED =
+            "[{\"template_name\":\"custom-var\",\"hook_operation\":[\"query\",\"insert\"]," +
+                "\"apply_to_app\":[\"*\"],\"filter_path\":[\"\$myvar/Private\"]}]"
+
+        val PACKAGE_VAR =
+            "[{\"template_name\":\"package-var\",\"hook_operation\":[\"query\",\"insert\"]," +
+                "\"apply_to_app\":[\"*\"],\"filter_path\":[\"\$package/Private\"]}]"
+    }
+}

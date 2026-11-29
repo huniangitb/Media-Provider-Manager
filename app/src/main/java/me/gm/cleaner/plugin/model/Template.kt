@@ -21,9 +21,12 @@ import com.google.gson.GsonBuilder
 import com.google.gson.annotations.SerializedName
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.hooker.InsertHooker
+import me.gm.cleaner.plugin.xposed.hooker.QueryFilter
 import me.gm.cleaner.plugin.xposed.hooker.QueryHooker
+import me.gm.cleaner.plugin.xposed.hooker.SqlSelection
 import me.gm.cleaner.plugin.xposed.util.FileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 
 data class Template(
@@ -185,6 +188,23 @@ class Templates(
     private val filteredCache = ConcurrentHashMap<String, List<Template>>()
 
     /**
+     * 按模板列表身份缓存的预编译规则快照。
+     *
+     * getApplicableTemplates / getFilteredTemplates 返回的列表是稳定引用（clearCache 才会换掉），
+     * 以 identity + 包名做键可以在一次查询内把变量展开、路径解析、模式正则编译全部前置，
+     * 逐行/逐规则只剩已经编译好的匹配器。
+     */
+    private val snapshotCache = ConcurrentHashMap<IdentityListKey, RuleSnapshot>()
+
+    /**
+     * 查询 SQL 下推条件的编译缓存。
+     *
+     * QueryFilter.build 是纯函数，但每次查询都要重新拼条件串与参数列表；对同一份模板快照
+     * 和同一张表，结果固定，直接复用。Optional.empty 表示「不需要过滤」也缓存命中。
+     */
+    private val queryFilterCache = ConcurrentHashMap<IdentityListKey, Optional<SqlSelection>>()
+
+    /**
      * 规则路径解析缓存。
      *
      * [resolveRulePath] 处在拦截热路径上：每次 insert 的过滤 / 只读 / 重定向检查、批量删除的
@@ -215,6 +235,10 @@ class Templates(
 
         /** 规则路径解析缓存的条目上限（键是配置里的原始路径，数量由配置决定） */
         private const val MAX_PATH_CACHE_SIZE = 256
+
+        private const val MAX_SNAPSHOT_CACHE_SIZE = 256
+
+        private const val MAX_FILTER_CACHE_SIZE = 256
 
         /** 应用级模板缓存键前缀（见 getApplicableTemplates） */
         private const val APPLICABLE_CACHE_PREFIX = "rules:"
@@ -256,6 +280,309 @@ class Templates(
     fun clearCache() {
         filteredCache.clear()
         resolvedRulePathCache.clear()
+        snapshotCache.clear()
+        queryFilterCache.clear()
+        RulePattern.clearCache()
+    }
+
+    /**
+     * 取 (模板列表, 包名) 对应的预编译规则快照。
+     *
+     * 热路径上的模板列表本身就是稳定引用（[getApplicableTemplates] / [getFilteredTemplates]
+     * 缓存到 [clearCache] 为止），所以按 identity 缓存就够：命中是一次 ConcurrentHashMap 读。
+     */
+    internal fun ruleSnapshot(templates: List<Template>, packageName: String = ""): RuleSnapshot {
+        val key = IdentityListKey(templates, packageName)
+        snapshotCache[key]?.let { return it }
+        val computed = RuleSnapshot(templates, packageName)
+        if (snapshotCache.size >= MAX_SNAPSHOT_CACHE_SIZE) snapshotCache.clear()
+        snapshotCache[key] = computed
+        return computed
+    }
+
+    /** 同一模板快照 + 表号下的 SQL 下推条件是纯函数结果，编译一次即可复用。 */
+    internal fun getQueryFilter(templates: List<Template>, table: Int): SqlSelection? {
+        val key = IdentityListKey(templates, table)
+        queryFilterCache[key]?.let { return it.orElse(null) }
+        val computed = QueryFilter.build(templates, table)
+        if (queryFilterCache.size >= MAX_FILTER_CACHE_SIZE) queryFilterCache.clear()
+        queryFilterCache[key] = Optional.ofNullable(computed)
+        return computed
+    }
+
+    /**
+     * 模板列表按身份比较，不用 List.equals：同一份内容由不同 generation 构建时也必须分别编译，
+     * 而 clearCache 后旧列表仍可能被某次拦截持有到结束，不能让它们共享缓存项。
+     */
+    private class IdentityListKey(val list: List<Template>, val extra: Any) {
+        override fun equals(other: Any?): Boolean =
+            other is IdentityListKey && list === other.list && extra == other.extra
+
+        override fun hashCode(): Int = 31 * System.identityHashCode(list) + extra.hashCode()
+    }
+
+    /**
+     * 一份模板列表 × 调用包名的预编译规则集。
+     *
+     * 拦截热路径上原先每行、每条规则都要重做的事——展开 $package、把规则解析成绝对路径、
+     * 按作用域分组、编译模式正则、拼重定向落点——在这里构造时做一次；之后逐行只剩已经
+     * 编译好的匹配器调用。判定口径与 [Templates] 里的即时实现逐条对应，调用方只做委托。
+     */
+    internal inner class RuleSnapshot internal constructor(
+        private val templates: List<Template>,
+        private val packageName: String,
+    ) {
+        /** 作用域层，高 → 低（应用专属 → 全局），空层不保留，与 [scopedGroups] 同序 */
+        private val scopes: List<Scope> = run {
+            val (appSpecific, global) = templates.partition { it.applyToApp?.contains("*") != true }
+            listOf(appSpecific, global).filter { it.isNotEmpty() }.map(::compileScope)
+        }
+
+        /** 全局层的沙盒是否被应用层显式关闭（见 [sandboxDisabledByExplicitTemplate]） */
+        val sandboxOverridden: Boolean = templates.sandboxDisabledByExplicitTemplate()
+
+        /** 沙盒对这份模板列表是否整体生效（与 [sandboxEffective] 同义，省掉调用方再扫一遍模板） */
+        val sandboxActive: Boolean = sandboxEffective(templates)
+
+        /** 有没有只读规则：没有时调用方可以整段跳过逐路径检查 */
+        val hasReadOnlyRules: Boolean = templates.any { !it.readOnlyPaths.isNullOrEmpty() }
+
+        /**
+         * 反向重定向表（target → source，均已解析），[reverseRedirectMappings] 的同一份结果。
+         * 不参与作用域分组：它是给游标逐行改写用的展示映射，与裁决次序无关。
+         */
+        val reverseMappings: List<PathMapping> = templates.flatMap { template ->
+            template.redirectRules.orEmpty().map { rule ->
+                PathMapping(
+                    resolveRulePath(rule.target, packageName),
+                    resolveRulePath(rule.source, packageName),
+                )
+            }
+        }
+
+        /** 重定向落点（已解析、去重）：写入走 source、落盘在 target，沙盒要按落点裁决 */
+        private val redirectTargets: List<CompiledRule> = templates
+            .flatMap { it.redirectRules.orEmpty() }
+            .mapTo(LinkedHashSet()) { resolveRulePath(it.target, packageName) }
+            .map(::compileRedirect)
+
+        /** 展示用映射：沙盒生效时为空表（口径见 [reverseRedirectMappingsForDisplay]） */
+        fun reverseMappingsForDisplay(sandboxed: Boolean): List<PathMapping> =
+            if (sandboxed) emptyList() else reverseMappings
+
+        /** [applyTemplates] 的单行版：省掉一次 List 分配 */
+        fun shouldIntercept(data: String, mimeType: String?): Boolean =
+            decide(data, MimeUtils.resolveMediaType(mimeType)) ?: false
+
+        /** 与 [Templates.applyTemplates] 同语义：逐行按作用域从高到低裁决，无人表态即放行 */
+        fun applyTemplates(dataList: List<String>, mimeTypeList: List<String>): List<Boolean> =
+            dataList.zip(mimeTypeList).map { (data, mimeType) ->
+                decide(data, MimeUtils.resolveMediaType(mimeType)) ?: false
+            }
+
+        private fun decide(data: String, mediaType: Int): Boolean? =
+            scopes.firstNotNullOfOrNull { it.decide(data, mediaType, sandboxOverridden) }
+
+        /**
+         * 单层作用域对一条数据的裁决；null 表示这一层没有任何规则涉及它，交给更低作用域。
+         *
+         * 作用域内同样是「放行优先」：同层命中 allowPaths 后，本层其它拒绝规则不再生效。
+         */
+        private fun Scope.decide(data: String, mediaType: Int, globalSandboxOverridden: Boolean): Boolean? {
+            if (allows.anyMatch(data)) return false
+            // 沙盒开启 → 拒绝所有媒体类型；全局层的沙盒被应用层显式关闭时跳过
+            if (hasSandbox && !(isGlobal && globalSandboxOverridden) && !isRedirectLanding(data)) {
+                return true
+            }
+            val rejected = entries.any { entry ->
+                (entry.permittedTypes != null && mediaType !in entry.permittedTypes) ||
+                        entry.filters.anyMatch(data)
+            }
+            return if (rejected) true else null
+        }
+
+        /** 一次判定只解析一次落点（旧写法把它放在 any 内，每个 target 都重跑一遍解析） */
+        private fun isRedirectLanding(path: String): Boolean {
+            val landing = resolveRedirect(path)
+            return redirectTargets.any { it.matches(landing) }
+        }
+
+        /**
+         * 与 [Templates.isReadOnlyPath] 同语义，逐层裁决：
+         * 作用域从高到低，**第一个有声明的作用域说了算**；层内 ALLOW 先于 RO
+         * （框架的固定次序是 HIDE > ALLOW > RO > REDIRECT）。
+         */
+        fun isReadOnlyPath(path: String): Boolean {
+            if (path.isEmpty()) return false
+            // 重定向让 source 与 target 指向同一份文件，两个方向都要检查：
+            // 只读规则写在 source 上时，落到 target 的文件同样受保护（反之亦然）
+            val candidates = arrayOf(path, resolveRedirect(path), reverseRedirect(path))
+            for (scope in scopes) {
+                // ALLOW 只按虚拟路径判：框架里 ALLOW 是「不重定向、放行到自身」，
+                // 换成重定向落点去套 ALLOW 会凭空造出一条豁免
+                if (scope.allows.anyMatch(path)) return false
+                if (scope.readOnly.any { rule -> candidates.any { rule.matchesChecked(it) } }) return true
+            }
+            return false
+        }
+
+        /** 与 [Templates.resolveRedirect] 同语义：source → target，带幂等保护 */
+        fun resolveRedirect(path: String): String =
+            remapByRules(path, guardIdempotent = true, reverse = false)
+
+        /** 与 [Templates.reverseRedirect] 同语义：target → source */
+        fun reverseRedirect(path: String): String =
+            remapByRules(path, guardIdempotent = false, reverse = true)
+
+        /**
+         * 在所有规则里找最匹配的一条做路径替换。
+         *
+         * 两层次序与框架裁决一致：先按作用域（应用专属 > 全局），**第一个有命中的作用域
+         * 说了算**；同层内取 from 最长的一条，避免宽规则压住窄规则——否则全局段的
+         * /DCIM/Sub 会盖住应用段的 /DCIM，而框架那边应用段先表态。
+         */
+        private fun remapByRules(path: String, guardIdempotent: Boolean, reverse: Boolean): String {
+            if (path.isEmpty()) return path
+            for (scope in scopes) {
+                var bestFromLength = -1
+                var bestResult: String? = null
+                for (mapping in scope.redirects) {
+                    val from = if (reverse) mapping.target else mapping.source
+                    val to = if (reverse) mapping.source else mapping.target
+                    val mapped = remapPath(path, from, to.resolved, guardIdempotent) ?: continue
+                    if (from.resolved.length > bestFromLength) {
+                        bestFromLength = from.resolved.length
+                        bestResult = mapped
+                    }
+                }
+                if (bestResult != null) return bestResult
+            }
+            return path
+        }
+
+        /**
+         * 按目录边界做前缀替换：/DCIM 只匹配 /DCIM 与 /DCIM/...，不会误伤 /DCIM2；
+         * 不区分大小写，与 [FileUtils.contains] 一致。
+         */
+        private fun remapPath(
+            path: String,
+            from: CompiledRule,
+            to: String,
+            guardIdempotent: Boolean,
+        ): String? {
+            val source = from.resolved
+            if (source.isEmpty()) return null
+            // 目标目录嵌套在源目录内时（/DCIM → /DCIM/Backup），已经在目标里的路径不再重复改写
+            if (guardIdempotent && isUnderOrEqual(to, source) && isUnderOrEqual(path, to)) return null
+            val regex = from.regex
+            if (regex != null) {
+                // 模式源按 fnmatch 整体匹配，再取「首个通配符之前的字面长度」切后缀拼落点，
+                // 与框架 check_redir_rule 的切法一致（/Download/*.mp3 命中 /Download/a.mp3 → a.mp3）
+                if (!regex.matches(path)) return null
+                val literal = from.literalPrefixLength
+                val suffix = if (literal >= path.length) "" else path.substring(literal)
+                val base = to.trimEnd('/')
+                return when {
+                    suffix.isEmpty() -> base
+                    suffix.startsWith("/") -> base + suffix
+                    else -> "$base/$suffix"
+                }
+            }
+            if (path.equals(source, ignoreCase = true)) return to
+            if (!isUnderOrEqual(path, source)) return null
+            return to + path.substring(source.length)
+        }
+
+        /** [child] 是否等于 [parent] 或位于 [parent] 目录下（不区分大小写，按目录边界匹配） */
+        private fun isUnderOrEqual(child: String, parent: String): Boolean {
+            if (parent.isEmpty() || child.length < parent.length) return false
+            if (child.equals(parent, ignoreCase = true)) return true
+            if (child.length == parent.length) return false
+            if (!child.regionMatches(0, parent, 0, parent.length, ignoreCase = true)) return false
+            val boundary = child[parent.length]
+            return boundary == '/' || boundary == '\\'
+        }
+
+        /** 逐条匹配；不支持的规则只在被求值时才记进 [unsupportedRules]，与旧的 matchesRule 时序一致 */
+        private fun List<CompiledRule>.anyMatch(path: String): Boolean = any { it.matchesChecked(path) }
+
+        private fun CompiledRule.matchesChecked(path: String): Boolean {
+            if (unsupported) {
+                unsupportedRules.add(raw)
+                return false
+            }
+            return matches(path)
+        }
+
+        /**
+         * 编译一条路径规则；空规则在框架侧永不命中，直接丢掉。
+         *
+         * 展开后仍有变量引用（段内自定义变量）的规则没有任何取值来源，只能显式判为「不支持」
+         * 而不是当字面路径去比较——字面比较永远不命中，等于悄悄把规则丢掉。
+         */
+        private fun compileRule(raw: String): CompiledRule? {
+            if (raw.isEmpty()) return null
+            val resolved = resolveRulePath(raw, packageName)
+            if (isUnsupported(raw)) return CompiledRule(raw, resolved, true, null, -1)
+            return compileRedirect(resolved, raw)
+        }
+
+        private fun isUnsupported(raw: String): Boolean {
+            // containsMatchIn 要扫整个串；规则里真的有变量引用时一定带 '$'，先用廉价检查短路
+            if ('$' !in raw) return false
+            val expanded = expandRuleVars(raw, packageName)
+            return '$' in expanded && VAR_REF_REGEX.containsMatchIn(expanded)
+        }
+
+        /** 已经是解析后路径的编译（重定向规则、落点用） */
+        private fun compileRedirect(resolved: String, raw: String = resolved): CompiledRule =
+            if (RulePattern.isPattern(resolved)) {
+                CompiledRule(
+                    raw = raw,
+                    resolved = resolved,
+                    unsupported = false,
+                    regex = RulePattern.toRegex(resolved),
+                    literalPrefixLength = RulePattern.literalPrefixLength(resolved),
+                )
+            } else {
+                CompiledRule(raw, resolved, unsupported = false, regex = null, literalPrefixLength = -1)
+            }
+
+        private fun compileScope(group: List<Template>): Scope {
+            val allows = ArrayList<CompiledRule>()
+            val entries = ArrayList<ScopeEntry>(group.size)
+            val readOnly = ArrayList<CompiledRule>()
+            val redirects = ArrayList<RedirectMapping>()
+            var hasSandbox = false
+            var isGlobal = false
+            for (template in group) {
+                template.allowPaths?.forEach { raw -> compileRule(raw)?.let(allows::add) }
+                // 每个模板保留一条 entry：类型白名单与 filterPath 在旧实现里是同一条 || 表达式，
+                // 求值次序（先类型、后 filterPath、命中即止）决定了哪些不支持规则会被记下来
+                entries += ScopeEntry(
+                    permittedTypes = template.permittedMediaTypes?.takeIf { it.isNotEmpty() },
+                    filters = template.filterPath.orEmpty().mapNotNull(::compileRule),
+                )
+                template.readOnlyPaths?.forEach { raw -> compileRule(raw)?.let(readOnly::add) }
+                template.redirectRules?.forEach { rule ->
+                    redirects += RedirectMapping(
+                        source = compileRedirect(resolveRulePath(rule.source, packageName)),
+                        target = compileRedirect(resolveRulePath(rule.target, packageName)),
+                    )
+                }
+                if (template.enableSandbox) hasSandbox = true
+                if (template.applyToApp?.contains("*") == true) isGlobal = true
+            }
+            return Scope(
+                allows = allows,
+                entries = entries,
+                readOnly = readOnly,
+                hasSandbox = hasSandbox,
+                isGlobal = isGlobal,
+                redirects = redirects,
+            )
+        }
+
     }
 
     /**
@@ -448,61 +775,10 @@ class Templates(
         packageName: String = "",
     ): List<Boolean> {
         if (templates.isEmpty()) return dataList.map { false }
-        val scopes = templates.scopedGroups()
-        val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
-        // 重定向先定落点再判沙盒：写入走的是 source 路径，落盘在 target，沙盒要按落点裁决
-        val redirectTargets = redirectTargetPrefixes(templates, packageName)
-        val isRedirectLanding: (String) -> Boolean = { path ->
-            redirectTargets.any {
-                RulePattern.matches(it, resolveRedirectInternal(templates, path, packageName))
-            }
-        }
-        return dataList.zip(mimeTypeList).map { (data, mimeType) ->
-            val mediaType = MimeUtils.resolveMediaType(mimeType)
-            // 作用域优先：由高到低，第一个对这条数据表态的作用域决定结果
-            scopes.firstNotNullOfOrNull { scope ->
-                scope.decide(data, mediaType, globalSandboxOverridden, isRedirectLanding, packageName)
-            } ?: false
-        }
+        return ruleSnapshot(templates, packageName).applyTemplates(dataList, mimeTypeList)
     }
 
-    /**
-     * 单个作用域对一条数据的裁决；返回 null 表示这一层没有任何规则涉及它，交给更低作用域。
-     *
-     * 作用域内同样是「放行优先」：同层命中 allowPaths 后，本层其它拒绝规则不再生效。
-     */
-    private fun List<Template>.decide(
-        data: String,
-        mediaType: Int,
-        globalSandboxOverridden: Boolean,
-        isRedirectLanding: (String) -> Boolean,
-        packageName: String,
-    ): Boolean? {
-        if (any { template ->
-                template.allowPaths?.any { matchesRule(it, data, packageName) } == true
-            }) {
-            return false
-        }
-        // 沙盒开启 → 拒绝所有媒体类型；全局层的沙盒被应用层显式关闭时跳过
-        val globalScope = any { it.applyToApp?.contains("*") == true }
-        if (any { it.enableSandbox } && !(globalScope && globalSandboxOverridden) &&
-            !isRedirectLanding(data)
-        ) {
-            return true
-        }
-        val rejected = any { template ->
-            (template.permittedMediaTypes != null && template.permittedMediaTypes.isNotEmpty() &&
-                    mediaType !in template.permittedMediaTypes) ||
-                    template.filterPath?.any { matchesRule(it, data, packageName) } == true
-        }
-        return if (rejected) true else null
-    }
 
-    /** 所有重定向规则的落点前缀（已解析成绝对路径） */
-    private fun redirectTargetPrefixes(templates: List<Template>, packageName: String): List<String> =
-        templates.flatMap { it.redirectRules.orEmpty() }
-            .map { resolveRulePath(it.target, packageName) }
-            .distinct()
 
     /**
      * 过滤无效的重定向规则，避免一条坏规则破坏所有应用的路径：
@@ -549,72 +825,16 @@ class Templates(
         return if (abs.length > 1) abs.trimEnd('/') else abs
     }
 
-    /** `$package` / `${package}` → 调用方包名；包名未知时原样保留，由 [matchesRule] 判为不支持 */
+    /** `$package` / `${package}` → 调用方包名；包名未知时原样保留，由 [RuleSnapshot] 判为不支持 */
     private fun expandRuleVars(raw: String, packageName: String): String =
         if (packageName.isEmpty() || '$' !in raw) raw else raw.replace(PACKAGE_VAR_REGEX, packageName)
-
-    /**
-     * 规则是否命中路径。
-     *
-     * 框架侧对 HIDE/RO/ALLOW 与 REDIRECT 的 source 都接受 [RulePattern] 模式与 `$变量`。
-     * 管理端只能还原 `$package`；其余变量（段内自定义变量）没有任何取值来源，只能显式判为
-     * 「不支持」而不是当字面路径去比较——字面比较永远不命中，等于悄悄把规则丢掉。命中的
-     * 不支持规则记进 [unsupportedRules] 供界面与测试核对。
-     */
-    private fun matchesRule(rawRule: String, path: String, packageName: String): Boolean {
-        if (rawRule.isEmpty()) return false
-        val expanded = expandRuleVars(rawRule, packageName)
-        if (VAR_REF_REGEX.containsMatchIn(expanded)) {
-            unsupportedRules.add(rawRule)
-            return false
-        }
-        return RulePattern.matches(resolveRulePath(expanded), path)
-    }
-
-    /**
-     * 按目录边界做前缀替换："/DCIM" 只匹配 "/DCIM" 与 "/DCIM/..."，不会误伤 "/DCIM2"；
-     * 匹配不区分大小写，与 [FileUtils.contains] 保持一致。
-     */
-    private fun remapPath(
-        path: String, from: String, to: String, guardIdempotent: Boolean = false
-    ): String? {
-        if (from.isEmpty()) return null
-        // 目标目录嵌套在源目录内时（如 /DCIM → /DCIM/Backup），已经在目标里的路径不再重复改写
-        if (guardIdempotent && isUnderOrEqual(to, from) && isUnderOrEqual(path, to)) return null
-        if (RulePattern.isPattern(from)) {
-            // 模式源按 fnmatch 整体匹配，再取「首个通配符之前的字面长度」切后缀拼落点，
-            // 与框架 check_redir_rule 的切法一致（/Download/*.mp3 命中 /Download/a.mp3 → a.mp3）
-            if (!RulePattern.toRegex(from).matches(path)) return null
-            val literal = RulePattern.literalPrefixLength(from)
-            val suffix = if (literal >= path.length) "" else path.substring(literal)
-            val base = to.trimEnd('/')
-            return when {
-                suffix.isEmpty() -> base
-                suffix.startsWith("/") -> base + suffix
-                else -> "$base/$suffix"
-            }
-        }
-        if (path.equals(from, ignoreCase = true)) return to
-        if (!isUnderOrEqual(path, from)) return null
-        return to + path.substring(from.length)
-    }
-
-    /** [child] 是否等于 [parent] 或位于 [parent] 目录下（不区分大小写，按目录边界匹配） */
-    private fun isUnderOrEqual(child: String, parent: String): Boolean {
-        if (parent.isEmpty() || child.length < parent.length) return false
-        if (child.equals(parent, ignoreCase = true)) return true
-        if (child.length == parent.length) return false
-        if (!child.regionMatches(0, parent, 0, parent.length, ignoreCase = true)) return false
-        val boundary = child[parent.length]
-        return boundary == '/' || boundary == '\\'
-    }
 
     /**
      * 检查 [path] 是否在任一作用于 [packageName] 的模板 readOnlyPaths 中。
      * 仅检查 readOnlyPaths 非空的模板；应用专属模板只对自己的应用生效。
      */
     fun isReadOnlyPath(path: String, packageName: String = ""): Boolean =
-        isReadOnlyPath(getApplicableTemplates(packageName), path, packageName)
+        ruleSnapshot(getApplicableTemplates(packageName), packageName).isReadOnlyPath(path)
 
     /**
      * 用已经取好的模板快照做只读检查（热路径专用：一次拦截里模板快照与重定向规则只取一次，
@@ -624,42 +844,7 @@ class Templates(
         applicableTemplates: List<Template>,
         path: String,
         packageName: String = "",
-    ): Boolean = isReadOnlyPathInternal(applicableTemplates, path, packageName)
-
-    /**
-     * 只读裁决，与框架 `br_resolve_decl` 的逐层口径同构：
-     * 作用域从高到低，**第一个有声明的作用域说了算**；层内 ALLOW 先于 RO
-     * （框架的固定次序是 HIDE > ALLOW > RO > REDIRECT）。
-     *
-     * 旧实现把所有层的 RO 做并集，于是应用段写 ALLOW 也取消不掉全局段的 RO，
-     * 而框架那边同一个路径是可写的。
-     */
-    private fun isReadOnlyPathInternal(
-        templates: List<Template>,
-        path: String,
-        packageName: String,
-    ): Boolean {
-        if (path.isEmpty()) return false
-        // 重定向让 source 与 target 指向同一份文件，两个方向都要检查：
-        // 只读规则写在 source 上时，落到 target 的文件同样受保护（反之亦然）
-        val candidates = arrayOf(
-            path,
-            resolveRedirectInternal(templates, path, packageName),
-            reverseRedirect(templates, path, packageName),
-        )
-        for (scope in templates.scopedGroups()) {
-            // ALLOW 只按虚拟路径判：框架里 ALLOW 的作用是「不重定向、放行到自身」，
-            // 用重定向落点去套 ALLOW 会凭空造出一条豁免。
-            if (scope.any { t -> t.allowPaths?.any { matchesRule(it, path, packageName) } == true }) {
-                return false
-            }
-            val readOnly = scope.any { t ->
-                t.readOnlyPaths?.any { rule -> candidates.any { matchesRule(rule, it, packageName) } } == true
-            }
-            if (readOnly) return true
-        }
-        return false
-    }
+    ): Boolean = ruleSnapshot(applicableTemplates, packageName).isReadOnlyPath(path)
 
     /**
      * 解析路径重定向：如果 [path] 匹配任一作用于 [packageName] 的模板 redirectRules 的
@@ -668,56 +853,14 @@ class Templates(
      * 只遍历该应用自己的模板，因此 A 应用的重定向规则不会作用到 B 应用。
      */
     fun resolveRedirect(path: String, packageName: String = ""): String =
-        resolveRedirect(getApplicableTemplates(packageName), path, packageName)
+        ruleSnapshot(getApplicableTemplates(packageName), packageName).resolveRedirect(path)
 
     /** 用已经取好的模板快照做重定向（热路径专用，避免重复查 LRU 缓存） */
     fun resolveRedirect(
         applicableTemplates: List<Template>,
         path: String,
         packageName: String = "",
-    ): String = resolveRedirectInternal(applicableTemplates, path, packageName)
-
-    private fun resolveRedirectInternal(
-        templates: List<Template>,
-        path: String,
-        packageName: String,
-    ): String = remapByRules(templates, path, guardIdempotent = true, packageName) { rule, pkg ->
-        resolveRulePath(rule.source, pkg) to resolveRulePath(rule.target, pkg)
-    }
-
-    /**
-     * 在所有模板的规则里找最匹配的一条做路径替换。
-     *
-     * 两层次序，与框架的裁决一致：先按作用域（应用专属 > 全局），**第一个有命中的作用域
-     * 说了算**；同一层内再取 from 最长的一条，避免宽规则压住窄规则。旧实现直接跨作用域
-     * 取最长前缀，于是全局段的 /DCIM/Sub 会盖住应用段的 /DCIM——框架那边应用段先表态。
-     */
-    private fun remapByRules(
-        templates: List<Template>,
-        path: String,
-        guardIdempotent: Boolean,
-        packageName: String,
-        direction: (Template.RedirectRule, String) -> Pair<String, String>,
-    ): String {
-        if (path.isEmpty()) return path
-        for (scope in templates.scopedGroups()) {
-            var bestFromLength = -1
-            var bestResult: String? = null
-            for (template in scope) {
-                val rules = template.redirectRules ?: continue
-                for (rule in rules) {
-                    val (from, to) = direction(rule, packageName)
-                    val mapped = remapPath(path, from, to, guardIdempotent) ?: continue
-                    if (from.length > bestFromLength) {
-                        bestFromLength = from.length
-                        bestResult = mapped
-                    }
-                }
-            }
-            if (bestResult != null) return bestResult
-        }
-        return path
-    }
+    ): String = ruleSnapshot(applicableTemplates, packageName).resolveRedirect(path)
 
     /**
      * 反转重定向：将 [path] 中匹配 target 前缀的部分替换为 source 前缀。
@@ -725,15 +868,7 @@ class Templates(
      * 同样只使用该应用自己的模板。
      */
     fun reverseRedirect(path: String, packageName: String = ""): String =
-        reverseRedirect(getApplicableTemplates(packageName), path, packageName)
-
-    private fun reverseRedirect(
-        templates: List<Template>,
-        path: String,
-        packageName: String = "",
-    ): String = remapByRules(templates, path, guardIdempotent = false, packageName) { rule, pkg ->
-        resolveRulePath(rule.target, pkg) to resolveRulePath(rule.source, pkg)
-    }
+        ruleSnapshot(getApplicableTemplates(packageName), packageName).reverseRedirect(path)
 
     /**
      * 预先算好该应用的反向重定向规则表（target → source，均已解析成绝对路径）。
@@ -749,15 +884,7 @@ class Templates(
     fun reverseRedirectMappings(
         applicableTemplates: List<Template>,
         packageName: String = "",
-    ): List<PathMapping> =
-        applicableTemplates.flatMap { template ->
-            template.redirectRules.orEmpty().map { rule ->
-                PathMapping(
-                    resolveRulePath(rule.target, packageName),
-                    resolveRulePath(rule.source, packageName),
-                )
-            }
-        }
+    ): List<PathMapping> = ruleSnapshot(applicableTemplates, packageName).reverseMappings
 
     /**
      * 查询结果里 _data 的展示映射。
@@ -773,7 +900,7 @@ class Templates(
         sandboxed: Boolean,
         packageName: String = "",
     ): List<PathMapping> =
-        if (sandboxed) emptyList() else reverseRedirectMappings(applicableTemplates, packageName)
+        ruleSnapshot(applicableTemplates, packageName).reverseMappingsForDisplay(sandboxed)
 }
 
 /**
@@ -816,3 +943,43 @@ internal fun List<Template>.scopedGroups(): List<List<Template>> {
     val (appSpecific, global) = partition { it.applyToApp?.contains("*") != true }
     return listOf(appSpecific, global).filter { it.isNotEmpty() }
 }
+
+// ---------------------------------------------------------------- 规则快照的构件
+// 声明在文件级而不是 [Templates.RuleSnapshot] 内部：Kotlin 不允许 inner class 里再嵌套类，
+// 而这些构件本身也不需要外部实例。
+
+/** 一条已编译的路径规则 */
+private class CompiledRule(
+    /** 配置里的原始规则串：只用于把不支持的规则记进 Templates.unsupportedRules */
+    val raw: String,
+    /** 变量已展开、已解析成绝对路径 */
+    val resolved: String,
+    /** 展开后仍有无法还原的变量：永不命中，被求值时记进 unsupportedRules */
+    val unsupported: Boolean,
+    /** 模式规则编译好的正则；字面规则为 null（按目录前缀比较） */
+    val regex: Regex?,
+    /** 模式里第一个通配符之前的字面长度，重定向拼落点用；字面规则无用 */
+    val literalPrefixLength: Int,
+) {
+    fun matches(path: String): Boolean =
+        if (regex != null) regex.matches(path) else FileUtils.contains(resolved, path)
+}
+
+/** 一个模板在拒绝判定里的两半：媒体类型白名单 + filterPath（判空后为 null 表示不限制） */
+private class ScopeEntry(
+    val permittedTypes: List<Int>?,
+    val filters: List<CompiledRule>,
+)
+
+/** 一条已解析的重定向规则：正向与反向映射共用同一对编译结果 */
+private class RedirectMapping(val source: CompiledRule, val target: CompiledRule)
+
+/** 一层作用域内所有模板的编译结果 */
+private class Scope(
+    val allows: List<CompiledRule>,
+    val entries: List<ScopeEntry>,
+    val readOnly: List<CompiledRule>,
+    val hasSandbox: Boolean,
+    val isGlobal: Boolean,
+    val redirects: List<RedirectMapping>,
+)
