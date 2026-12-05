@@ -23,7 +23,13 @@ class RemoteConfigStoreTest {
             private set
         private var cache: String? = null
 
-        override fun read(): String? = cache ?: text.also { cache = it }
+        /** 模拟读取失败（文件被锁 / 存储不可用） */
+        var readFailing = false
+
+        override fun read(): String? {
+            if (readFailing) throw java.io.IOException("read failed")
+            return cache ?: text.also { cache = it }
+        }
 
         /** 模拟落盘失败（磁盘满 / 权限被撤） */
         var failing = false
@@ -323,6 +329,83 @@ class RemoteConfigStoreTest {
 
         assertNull(store.content)
         assertTrue(store.templates.isEmpty())
+    }
+
+    @Test
+    fun reloadKeepsUnsyncedSnapshotWhenDiskIsEmpty() {
+        val storage = FakeStorage()
+        val store = RemoteConfigStore(storage)
+        storage.failing = true
+        store.offer(RemoteConfigStore.SOURCE_PUSH, templateJson("a"), null, 1_000L)
+        assertEquals(templateJson("a"), store.content)
+
+        // 落盘失败后文件被清空（或从来没写成功过）：一次重读不能把已生效的规则清掉
+        storage.writeExternally("")
+        storage.failing = false
+        assertTrue(store.reloadFromDisk())
+
+        assertEquals(templateJson("a"), store.content)
+        assertEquals("内存里那份要补写到磁盘", templateJson("a"), RemoteConfigSnapshot.decode(storage.text)?.content)
+        assertTrue(store.reloadFromDisk())
+        assertEquals(templateJson("a"), store.content)
+    }
+
+    @Test
+    fun reloadKeepsUnsyncedSnapshotWhenDiskIsUnreadable() {
+        val storage = FakeStorage()
+        val store = RemoteConfigStore(storage)
+        storage.failing = true
+        store.offer(RemoteConfigStore.SOURCE_PULL, templateJson("a"), null, 1_000L)
+
+        storage.failing = false
+        storage.readFailing = true
+        assertTrue(store.reloadFromDisk())
+
+        assertEquals(templateJson("a"), store.content)
+        assertTrue(store.templates.isNotEmpty())
+    }
+
+    @Test
+    fun partialSwitchesKeepKnownFields() {
+        val store = RemoteConfigStore(FakeStorage())
+        store.offer(
+            RemoteConfigStore.SOURCE_PULL,
+            templateJson("a"),
+            switches(globalInject = true, skipSystemApps = true),
+            1_000L,
+        )
+        // 这一轮只读到 SKIP_SYSTEM_APPS：GLOBAL_INJECT 不能退回未知
+        store.offer(
+            RemoteConfigStore.SOURCE_PULL,
+            templateJson("b"),
+            switches(globalInject = null, skipSystemApps = false),
+            2_000L,
+        )
+
+        assertEquals(true, store.switches?.globalInject)
+        assertEquals(false, store.switches?.skipSystemApps)
+        // 两个开关都在时 SKIP_SYSTEM_APPS 才收窄通配模板
+        assertFalse(store.skipSystemApps)
+    }
+
+    @Test
+    fun unknownSchemaKeepsDocumentAndMemory() {
+        val storage = FakeStorage("""{"schema":99,"content":{"body":"[]","timestamp_ms":9}}""")
+        val fresh = RemoteConfigStore(storage)
+
+        assertFalse(fresh.restoreFromDisk())
+        assertNull(fresh.content)
+        assertTrue("更新的版本写的文档不能被本版本清掉", storage.text.contains("\"schema\":99"))
+
+        // 内存里已有快照时，读到更新的版本也不能动它
+        val live = FakeStorage()
+        val store = RemoteConfigStore(live)
+        store.offer(RemoteConfigStore.SOURCE_PULL, templateJson("a"), null, 1_000L)
+        live.writeExternally("""{"schema":99,"content":{"body":"[]"}}""")
+
+        assertTrue(store.reloadFromDisk())
+        assertEquals(templateJson("a"), store.content)
+        assertTrue("文档留在原处，等更新的版本去读", live.text.contains("\"schema\":99"))
     }
 
     @Test

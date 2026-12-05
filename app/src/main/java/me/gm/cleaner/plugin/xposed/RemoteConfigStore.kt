@@ -40,6 +40,14 @@ internal interface RemoteConfigStorage {
 }
 
 /**
+ * 文档的 schema 版本比本进程认识的新。
+ *
+ * 与「文档损坏」分开：内容本身可能是完好的，只是由更新过的版本写的。此刻既不能按本版本的
+ * 解析规则去读它，也不该把文件清掉——交给读得懂它的版本，本进程继续用内存里现有的快照。
+ */
+internal class UnsupportedSchemaException(val schema: Int) : Exception("unsupported snapshot schema: $schema")
+
+/**
  * 一份远程模板快照 —— 内存与磁盘上都只有这一个对象。
  *
  * [timestampMs] 是这份内容被观察到的时刻：拉取用**请求发起**时刻，推送用回调到达时刻。
@@ -85,7 +93,7 @@ internal data class RemoteConfigSnapshot(
     }.toString()
 
     companion object {
-        /** 文档格式版本；读到不认识的版本按损坏处理，不清盘也不替换现有快照 */
+        /** 文档格式版本；读到不认识的版本时保留文件与内存快照，按损坏处理就会清掉它 */
         const val SCHEMA_VERSION = 1
 
         private const val KEY_SCHEMA = "schema"
@@ -121,7 +129,8 @@ internal data class RemoteConfigSnapshot(
          * 按「时间戳 0、开关未知」接受 —— 之后任何一次新到达的配置都能替换它。
          *
          * @return null 表示文件里没有配置（空文件）
-         * @throws Exception 文档损坏或版本不认识
+         * @throws UnsupportedSchemaException 文档版本比本进程认识的新
+         * @throws Exception 文档损坏
          */
         fun decode(text: String): RemoteConfigSnapshot? {
             if (text.isBlank()) return null
@@ -130,7 +139,7 @@ internal data class RemoteConfigSnapshot(
             val root = JSONObject(text)
             val schema = root.optInt(KEY_SCHEMA, 0)
             if (schema != SCHEMA_VERSION) {
-                throw IllegalArgumentException("unsupported snapshot schema: " + schema)
+                throw UnsupportedSchemaException(schema)
             }
             val body = root.optJSONObject(KEY_CONTENT)?.optString(KEY_BODY, "") ?: ""
             if (body.isBlank()) return null
@@ -247,7 +256,7 @@ internal class RemoteConfigStore(
             return Result.REJECTED
         }
         val candidate = try {
-            RemoteConfigSnapshot.of(body, timestampMs, switches ?: current?.switches)
+            RemoteConfigSnapshot.of(body, timestampMs, mergeSwitches(switches, current?.switches))
         } catch (e: Exception) {
             RemoteConfigLogBuffer.log(
                 "[" + source + "] payload rejected: " + e.javaClass.simpleName + ": " + e.message +
@@ -267,6 +276,28 @@ internal class RemoteConfigStore(
         persist(candidate, source)
         install(candidate, source)
         return Result.ACCEPTED
+    }
+
+    /**
+     * 与已知的开关做字段级合并。
+     *
+     * 这一次 STATIC 只读到一半（一个开关有值、另一个没值）时，没读到的那个沿用上一次的值：
+     * 对象级回退 `switches ?: previous` 会让「读到一半」整体盖掉已知状态，
+     * SKIP_SYSTEM_APPS 于是退回 false，同步全局注入也跟着不再改写模板。
+     */
+    private fun mergeSwitches(
+        switches: TemplateCompat.GlobalSwitches?,
+        previous: TemplateCompat.GlobalSwitches?,
+    ): TemplateCompat.GlobalSwitches? {
+        if (switches == null) return previous
+        if (previous == null) return switches
+        val globalInject = switches.globalInject ?: previous.globalInject
+        val skipSystemApps = switches.skipSystemApps ?: previous.skipSystemApps
+        if (globalInject == switches.globalInject && skipSystemApps == switches.skipSystemApps) {
+            return switches
+        }
+        if (globalInject == null && skipSystemApps == null) return null
+        return TemplateCompat.GlobalSwitches(globalInject, skipSystemApps)
     }
 
     /**
@@ -310,45 +341,73 @@ internal class RemoteConfigStore(
         } catch (t: Throwable) {
             RemoteConfigLogBuffer.log("Snapshot read FAILED: " + t.javaClass.simpleName + ": " + t.message)
             L.e("RemoteConfigStore", "read failed", t)
+            // 读不出来的磁盘已经不是可信来源；内存里那份还没落盘的快照仍然是当前配置
+            if (keepUnsyncedSnapshot()) return true
             if (clearWhenMissing) clearSnapshot()
             return false
         }
         if (text.isBlank()) {
             RemoteConfigLogBuffer.log("Snapshot file is empty")
+            if (keepUnsyncedSnapshot()) return true
             if (clearWhenMissing) clearSnapshot()
             return false
         }
         val snapshot = try {
             RemoteConfigSnapshot.decode(text)
+        } catch (e: UnsupportedSchemaException) {
+            // 文件是更新的版本写的：留着文件，也留着内存里这份，等读得懂它的版本处理
+            RemoteConfigLogBuffer.log("Snapshot schema " + e.schema + " is newer than supported, keeping file and memory")
+            return current != null
         } catch (e: Exception) {
             RemoteConfigLogBuffer.log(
                 "Snapshot decode FAILED: " + e.javaClass.simpleName + ": " + e.message +
                     " | preview: " + text.take(120)
             )
             L.e("RemoteConfigStore", "decode failed", e)
+            // 内存里还有没落盘的快照时以它为准，顺手把这份坏文档覆盖掉
+            if (keepUnsyncedSnapshot()) return true
             current = null
             persistText("")
             notifyChanged()
             return false
         }
         if (snapshot == null) {
+            if (keepUnsyncedSnapshot()) return true
             if (clearWhenMissing) clearSnapshot()
             return false
         }
-        // 上次落盘失败的快照还在内存里，而磁盘这份更旧：重读不能把它顶掉，
-        // 否则规则在下次拉取成功前退回旧版本；顺手补写一次。
-        val pending = unsyncedSnapshot
+        // 磁盘这份是完整的，但它可能比内存里那份还没落盘的更旧：重读不能把新的顶掉，
+        // 否则规则在下次落盘成功前退回旧版本；顺手补写一次。
         val memory = current
-        if (pending != null && memory != null && !snapshot.isNewerThan(memory)) {
+        if (unsyncedSnapshot != null && memory != null && !snapshot.isNewerThan(memory)) {
             RemoteConfigLogBuffer.log(
                 "disk v=" + snapshot.timestampMs + " (" + snapshot.hash.take(8) +
                     ") older than unsynced memory v=" + memory.timestampMs + " (" +
                     memory.hash.take(8) + "), keeping memory snapshot"
             )
-            if (persistText(memory.encode(), "disk")) unsyncedSnapshot = null
-            return true
+            if (keepUnsyncedSnapshot()) return true
         }
+        unsyncedSnapshot = null
         install(snapshot, "disk")
+        return true
+    }
+
+    /**
+     * 内存里那份「落盘失败、磁盘上还没有」的快照优先：重读磁盘不能把它顶掉。
+     *
+     * 补写成功就清掉待落盘标记，磁盘与内存重新一致；补写还是失败就继续留着，
+     * 下次提交或下次重读再试。
+     *
+     * @return true 表示保留（并补写）了内存快照
+     */
+    private fun keepUnsyncedSnapshot(): Boolean {
+        val pending = unsyncedSnapshot ?: return false
+        val memory = current ?: return false
+        RemoteConfigLogBuffer.log(
+            "keeping unsynced memory v=" + memory.timestampMs + " (" + memory.hash.take(8) +
+                ") over disk by v=" + pending.timestampMs + " (" + pending.hash.take(8) + ")"
+        )
+        if (persistText(memory.encode(), "disk")) unsyncedSnapshot = null
         return true
     }
 

@@ -18,8 +18,15 @@ internal object RulePattern {
     private const val MAX_CACHE_SIZE = 1024
     private val regexCache = ConcurrentHashMap<String, Regex>()
 
+    // 编译不出来的模式（字符类写成 [z-a] / [] 这类非法区间）单独记一份：
+    // 同一条配置在每次求值时都会重走一遍编译，否则反复抛异常。
+    private val invalidPatterns: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** 配置整体替换时清空编译缓存；Regex 本身是纯函数结果，不清也不影响正确性。 */
-    fun clearCache() = regexCache.clear()
+    fun clearCache() {
+        regexCache.clear()
+        invalidPatterns.clear()
+    }
 
     /** 该规则串是否是模式（首字符 `?` 是存储根前缀，不算通配符） */
     fun isPattern(raw: String): Boolean {
@@ -79,6 +86,23 @@ internal object RulePattern {
         // 高速缓存命中率优先：溢出时直接返回本次编译结果，不整体清空让后续全部重新编译。
         if (regexCache.size < MAX_CACHE_SIZE) regexCache[pattern] = compiled
         return compiled
+    }
+
+    /**
+     * 与 [toRegex] 同语义，但编译不出来的模式返回 null 而不抛异常。
+     *
+     * fnmatch 的字符类是原样搬进正则的，配置里写成 `[z-a]` / `[]` / `[!]` 时正则编译会失败。
+     * 这类规则只能整条判为不可用：异常抛出去会连同一次调用里其它规则的保护一起丢掉。
+     */
+    fun toRegexOrNull(pattern: String): Regex? {
+        regexCache[pattern]?.let { return it }
+        if (pattern in invalidPatterns) return null
+        return try {
+            toRegex(pattern)
+        } catch (e: IllegalArgumentException) {
+            if (invalidPatterns.size < MAX_CACHE_SIZE) invalidPatterns.add(pattern)
+            null
+        }
     }
 
     /**

@@ -267,19 +267,18 @@ internal object QueryFilter {
     /**
      * 编译一条规则路径；null 表示这条规则不参与过滤。
      *
-     * 展开变量后仍留有变量引用的规则没有取值来源，与 [RuleSnapshot] 的「不支持」同口径：
-     * 整条丢弃，而不是退化成字面路径——字面比较永远不命中，等于让这条规则悄悄放行。
+     * 展开变量后仍留有变量引用的规则没有取值来源，模式编译不出来（非法字符类）的规则没有
+     * 可用的匹配器，两者与 [RuleSnapshot] 的「不支持」同口径：整条丢弃，而不是退化成字面路径
+     * ——字面比较永远不命中，等于让这条规则悄悄放行。
      */
     private fun compileRule(raw: String, packageName: String): PathRule? {
         if (raw.isEmpty()) return null
         val expanded = expandRuleVars(raw, packageName)
         if ('$' in expanded && VAR_REF_REGEX.containsMatchIn(expanded)) return null
         val resolved = resolveRulePath(expanded)
-        return if (RulePattern.isPattern(resolved)) {
-            PathRule(resolved, toGlob(resolved), RulePattern.toRegex(resolved))
-        } else {
-            PathRule(resolved, null, null)
-        }
+        if (!RulePattern.isPattern(resolved)) return PathRule(resolved, null, null)
+        val regex = RulePattern.toRegexOrNull(resolved) ?: return null
+        return PathRule(resolved, toGlob(resolved), regex)
     }
 
     /**

@@ -239,10 +239,34 @@ class RuleSnapshotTest {
         )
 
         val types = load(IMAGE_ONLY)
+        // 拿不到 MIME 时无从判断类型，按「可能拒绝」拦下
         assertTrue(
             types.ruleSnapshot(types.getFilteredTemplates("insert", pkg), pkg)
                 .shouldIntercept(null, null),
         )
+        // 拿到了 MIME 就按它判：白名单里有该类型时不能因为缺路径被拒（合法插入不该失败）
+        val typeRules = types.ruleSnapshot(types.getFilteredTemplates("insert", pkg), pkg)
+        assertFalse(typeRules.shouldIntercept(null, "image/jpeg"))
+        assertFalse(typeRules.shouldIntercept("", "image/jpeg"))
+        // 类型不在白名单里仍然拒
+        assertTrue(typeRules.shouldIntercept(null, "video/mp4"))
+    }
+
+    @Test
+    fun invalidPatternRuleOnlyDisablesItself() {
+        val templates = load(INVALID_PATTERN)
+        val pkg = "com.app.a"
+        val rules = templates.ruleSnapshot(templates.getFilteredTemplates("insert", pkg), pkg)
+
+        // 非法字符类的规则编译不出来，只判为不支持；同一份模板里另一条规则照常生效
+        assertTrue(rules.shouldIntercept("$root/DCIM/a.jpg", "image/jpeg"))
+        assertFalse(rules.shouldIntercept("$root/Public/a.jpg", "image/jpeg"))
+        assertTrue(templates.unsupportedRules.contains("/Private/[z-a]"))
+
+        // 查询侧同一份规则：不抛异常，坏规则整条丢弃
+        val scoped = templates.getFilteredTemplates("query", pkg)
+        templates.getQueryFilter(scoped, MediaTables.FILES)
+        assertTrue(templates.applyTemplates(scoped, listOf("$root/DCIM/a.jpg"), listOf("image/jpeg"), pkg).first())
     }
 
     @Test
@@ -361,6 +385,23 @@ class RuleSnapshotTest {
                 "hook_operation": ["query", "insert"],
                 "apply_to_app": ["*"],
                 "redirect_rules": [{"source": "/DCIM/A", "target": "/DCIM/A/B"}]
+              }
+            ]
+        """
+
+        const val INVALID_PATTERN = """
+            [
+              {
+                "template_name": "bad-pattern",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "filter_path": ["/Private/[z-a]"]
+              },
+              {
+                "template_name": "good-pattern",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "filter_path": ["/DCIM"]
               }
             ]
         """

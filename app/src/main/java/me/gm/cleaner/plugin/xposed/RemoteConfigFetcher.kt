@@ -86,7 +86,11 @@ internal class RemoteConfigFetcher(
          * 不在、旧广播没有 switches）返回 null，调用方保留上一次读到的值。
          */
         internal fun fetchGlobalSwitches(): TemplateCompat.GlobalSwitches? =
-            TemplateCompat.switchesFromStatic(fetchSwitchesPayload())
+            TemplateCompat.switchesFromStatic(fetchSwitchesPayload()).takeUnless {
+                // 载荷里没有 switches 时得到的「两个都未知」不是一个读数：把它当成有效值交给
+                // 快照，会把已知的 ON/OFF 覆盖成未知
+                it.globalInject == null && it.skipSystemApps == null
+            }
     }
 
     /** 上次拉取遇到的错误信息 */
@@ -157,8 +161,14 @@ internal class RemoteConfigFetcher(
         RemoteConfigLogBuffer.log("JNI fetch succeeded, ${response.length} chars")
         // 这次读不到开关就沿用快照里的值，不让「读不到」把已知的 ON 退回 false
         val switches = fetchGlobalSwitches()
-        // 本地关掉「同步全局注入」时不去覆盖模板：全局模板用自己配置里的值
-        val globalInject = if (followGlobalInject) switches?.globalInject else null
+        // 本地关掉「同步全局注入」时不去覆盖模板：全局模板用自己配置里的值。
+        // 这一轮没读到 GLOBAL_INJECT 时沿用上一次读到的值，否则模板里的注入状态与
+        // injector 侧对不上（开关是 ON，模板却被当成未同步）
+        val globalInject = if (followGlobalInject) {
+            switches?.globalInject ?: store.switches?.globalInject
+        } else {
+            null
+        }
         RemoteConfigLogBuffer.log(
             "Global inject switch: ${if (globalInject == null) "unavailable" else if (globalInject) "ON" else "OFF"}" +
                 ", skip system apps: ${switches?.skipSystemApps ?: store.switches?.skipSystemApps}" +

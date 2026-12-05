@@ -359,7 +359,13 @@ class ManagerService : IManagerService.Stub() {
      * 这是模板热更新的唯一入口：本地写入、手动拉取、订阅推送、后台重试
      * 成功/失败、缓存恢复与损坏清理都走这里，保证 UI 与 hook 看到的规则一致。
      * 重建（而不是 clearCache）可以保证正在执行的拦截拿到的是同一份快照。
+     *
+     * 读远程模板与赋值必须是一步：两处并发刷新时，先取到旧快照的那一次可能后赋值，
+     * 把新提交的模板盖回去。快照提交本身在 [RemoteConfigStore] 的锁里、并且是在锁内
+     * 回调这里，所以按提交顺序串行执行就能让最后一次提交最终生效（锁序只有 store → 此处，
+     * 本方法不再回头拿 store 的锁）。
      */
+    @Synchronized
     private fun refreshTemplates() {
         val store = remoteConfigStore
         ruleSp.templates = Templates(
@@ -580,6 +586,8 @@ class ManagerService : IManagerService.Stub() {
                 applyCircuitBreakerPreferences()
                 applyRemoteAutoSyncPreference()
                 applyFuseEventPreference()
+                // 同步全局注入是本地开关，下一次拉取要按新值决定是否改写模板
+                RemoteConfigFetcher.setFollowGlobalInject(syncGlobalInjectEnabled())
                 // 关闭用量记录时同时作废正在收集的采样，并等当前这批写入结束
                 recordWriter?.setEnabled(usageRecordPreferenceEnabled())
             }

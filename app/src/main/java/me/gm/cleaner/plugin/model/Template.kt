@@ -379,12 +379,17 @@ class Templates(
          * [applyTemplates] 的单行版：省掉一次 List 分配。
          *
          * [data] 允许为空：插入方推导不出落点路径时（DATA 缺失且补全失败），放行等于让这条写入
-         * 整条绕过规则。此时按 fail-closed 处理——只要有一层存在可能与路径无关的拒绝规则就拦下，
-         * 所有层都没有这类规则时才放行。
+         * 整条绕过规则，所以仍然裁决，只是拿不到路径可匹配。判定口径与带路径时一致：
+         * 沙盒照样全拒（落点无从判断，不能因此放行），类型白名单按实际 MIME 判，
+         * 只按路径匹配的规则（filterPath）无从验证，仍按「可能拒绝」对待。
          */
         fun shouldIntercept(data: String?, mimeType: String?): Boolean {
-            if (data.isNullOrEmpty()) return scopes.any { it.hasRejectingRules }
-            return decide(data, MimeUtils.resolveMediaType(mimeType)) ?: false
+            val mediaType = MimeUtils.resolveMediaType(mimeType)
+            if (data.isNullOrEmpty()) {
+                return scopes.firstNotNullOfOrNull { it.decideWithoutPath(mediaType, sandboxOverridden) }
+                    ?: false
+            }
+            return decide(data, mediaType) ?: false
         }
 
         /** 与 [Templates.applyTemplates] 同语义：逐行按作用域从高到低裁决，无人表态即放行 */
@@ -484,7 +489,7 @@ class Templates(
             guardIdempotent: Boolean,
         ): String? {
             val source = from.resolved
-            if (source.isEmpty()) return null
+            if (source.isEmpty() || from.unsupported) return null
             // 目标目录嵌套在源目录内时（/DCIM → /DCIM/Backup），已经在目标里的路径不再重复改写
             if (guardIdempotent && isUnderOrEqual(to, source) && isUnderOrEqual(path, to)) return null
             val regex = from.regex
@@ -547,19 +552,27 @@ class Templates(
             return '$' in expanded && VAR_REF_REGEX.containsMatchIn(expanded)
         }
 
-        /** 已经是解析后路径的编译（重定向规则、落点用） */
-        private fun compileRedirect(resolved: String, raw: String = resolved): CompiledRule =
-            if (RulePattern.isPattern(resolved)) {
-                CompiledRule(
-                    raw = raw,
-                    resolved = resolved,
-                    unsupported = false,
-                    regex = RulePattern.toRegex(resolved),
-                    literalPrefixLength = RulePattern.literalPrefixLength(resolved),
-                )
-            } else {
-                CompiledRule(raw, resolved, unsupported = false, regex = null, literalPrefixLength = -1)
+        /**
+         * 已经是解析后路径的编译（重定向规则、落点用）。
+         *
+         * 模式编译不出来时判为「不支持」：这条规则永不命中并记进 [unsupportedRules]。
+         * 一条写错的规则不能连坐——编译异常抛到 applyTemplates 之外，同一次调用里其它规则的
+         * 保护会一起失效。
+         */
+        private fun compileRedirect(resolved: String, raw: String = resolved): CompiledRule {
+            if (!RulePattern.isPattern(resolved)) {
+                return CompiledRule(raw, resolved, unsupported = false, regex = null, literalPrefixLength = -1)
             }
+            val regex = RulePattern.toRegexOrNull(resolved)
+                ?: return CompiledRule(raw, resolved, unsupported = true, regex = null, literalPrefixLength = -1)
+            return CompiledRule(
+                raw = raw,
+                resolved = resolved,
+                unsupported = false,
+                regex = regex,
+                literalPrefixLength = RulePattern.literalPrefixLength(resolved),
+            )
+        }
 
         private fun compileScope(group: List<Template>): Scope {
             val allows = ArrayList<CompiledRule>()
@@ -967,15 +980,18 @@ private class CompiledRule(
     val raw: String,
     /** 变量已展开、已解析成绝对路径 */
     val resolved: String,
-    /** 展开后仍有无法还原的变量：永不命中，被求值时记进 unsupportedRules */
+    /** 规则不可用（展开后仍有无法还原的变量，或模式编译不出来）：永不命中，被求值时记进 unsupportedRules */
     val unsupported: Boolean,
     /** 模式规则编译好的正则；字面规则为 null（按目录前缀比较） */
     val regex: Regex?,
     /** 模式里第一个通配符之前的字面长度，重定向拼落点用；字面规则无用 */
     val literalPrefixLength: Int,
 ) {
-    fun matches(path: String): Boolean =
-        if (regex != null) regex.matches(path) else FileUtils.contains(resolved, path)
+    fun matches(path: String): Boolean = when {
+        unsupported -> false
+        regex != null -> regex.matches(path)
+        else -> FileUtils.contains(resolved, path)
+    }
 }
 
 /** 一个模板在拒绝判定里的两半：媒体类型白名单 + filterPath（判空后为 null 表示不限制） */
@@ -997,11 +1013,18 @@ private class Scope(
     val redirects: List<RedirectMapping>,
 ) {
     /**
-     * 这一层是否含「与路径无关也能拒绝」的规则（沙盒 / 类型白名单 / filterPath）。
+     * 没有落点路径时的裁决；null 表示这一层没有任何规则涉及这条写入，交给更低作用域。
      *
-     * 写入方的路径推导失败时没有任何路径可以拿去匹配，只有这些规则还能给出判定；
-     * 一层都不含时这条写入确实不受本层约束。
+     * 与带路径的裁决同一套次序，只是少了路径匹配：沙盒仍然全拒（只是全局层的沙盒被应用层
+     * 显式关闭时跳过），类型白名单按拿到的 MIME 判——类型对得上的写入不该因为没有路径被拒；
+     * filterPath 没有路径可比，只能继续按「可能拒绝」对待。
      */
-    val hasRejectingRules: Boolean =
-        hasSandbox || entries.any { it.permittedTypes != null || it.filters.isNotEmpty() }
+    fun decideWithoutPath(mediaType: Int, globalSandboxOverridden: Boolean): Boolean? {
+        if (hasSandbox && !(isGlobal && globalSandboxOverridden)) return true
+        val rejected = entries.any { entry ->
+            (entry.permittedTypes != null && mediaType !in entry.permittedTypes) ||
+                    entry.filters.isNotEmpty()
+        }
+        return if (rejected) true else null
+    }
 }
