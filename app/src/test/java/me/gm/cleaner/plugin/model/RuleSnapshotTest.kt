@@ -213,6 +213,47 @@ class RuleSnapshotTest {
         assertTrue(templates.unsupportedRules.isEmpty())
     }
 
+    // ------------------------------------------------------------ 路径未知的写入
+
+    @Test
+    fun unknownPathIsInterceptedWhenARejectingRuleExists() {
+        val sandbox = load(SANDBOX)
+        val pkg = "com.app.a"
+        val rules = sandbox.ruleSnapshot(sandbox.getFilteredTemplates("insert", pkg), pkg)
+
+        // 沙盒的判定与路径无关：推导不出落点也不能当成放行
+        assertTrue(rules.shouldIntercept(null, "image/jpeg"))
+        assertTrue(rules.shouldIntercept("", "image/jpeg"))
+        // 有路径时行为不变，放行条件仍然优先
+        assertFalse(rules.shouldIntercept("$root/Public/a.jpg", "image/jpeg"))
+    }
+
+    @Test
+    fun unknownPathIsInterceptedByFilterPathOrTypeWhitelist() {
+        val filterOnly = load(FILTER_ONLY)
+        val pkg = "com.app.a"
+        assertTrue(
+            filterOnly
+                .ruleSnapshot(filterOnly.getFilteredTemplates("insert", pkg), pkg)
+                .shouldIntercept(null, "image/jpeg"),
+        )
+
+        val types = load(IMAGE_ONLY)
+        assertTrue(
+            types.ruleSnapshot(types.getFilteredTemplates("insert", pkg), pkg)
+                .shouldIntercept(null, null),
+        )
+    }
+
+    @Test
+    fun unknownPathPassesWhenNoRuleCouldRejectIt() {
+        val allowOnly = load(ALLOW_ONLY)
+        val pkg = "com.app.a"
+        val rules = allowOnly.ruleSnapshot(allowOnly.getFilteredTemplates("insert", pkg), pkg)
+
+        assertFalse(rules.shouldIntercept(null, "image/jpeg"))
+    }
+
     private companion object {
         /** 段内自定义变量：管理端没有取值来源，只能判为不支持 */
         const val UNSUPPORTED_RULE = "\$myvar/Private"
@@ -235,6 +276,39 @@ class RuleSnapshotTest {
                 "template_name": "plain",
                 "hook_operation": ["query"],
                 "apply_to_app": ["*"]
+              }
+            ]
+        """
+
+        const val FILTER_ONLY = """
+            [
+              {
+                "template_name": "filter-only",
+                "hook_operation": ["insert"],
+                "apply_to_app": ["*"],
+                "filter_path": ["/Private"]
+              }
+            ]
+        """
+
+        const val IMAGE_ONLY = """
+            [
+              {
+                "template_name": "image-only",
+                "hook_operation": ["insert"],
+                "apply_to_app": ["*"],
+                "permitted_media_types": [1]
+              }
+            ]
+        """
+
+        const val ALLOW_ONLY = """
+            [
+              {
+                "template_name": "allow-only",
+                "hook_operation": ["insert"],
+                "apply_to_app": ["*"],
+                "allow_paths": ["/Public"]
               }
             ]
         """

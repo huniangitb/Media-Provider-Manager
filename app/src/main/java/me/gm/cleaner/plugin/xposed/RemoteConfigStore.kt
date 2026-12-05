@@ -195,6 +195,13 @@ internal class RemoteConfigStore(
     @Volatile
     private var current: RemoteConfigSnapshot? = null
 
+    /**
+     * 落盘失败后仍留在内存里、磁盘还没有的快照。
+     *
+     * 非空说明磁盘文档比内存旧：此时从磁盘重读会把新规则顶掉，必须继续以内存为准。
+     */
+    private var unsyncedSnapshot: RemoteConfigSnapshot? = null
+
     /** 当前快照的模板数组原文；无快照时为 null */
     val content: String? get() = current?.content
 
@@ -289,6 +296,7 @@ internal class RemoteConfigStore(
     @Synchronized
     fun clear() {
         current = null
+        unsyncedSnapshot = null
         persistText("")
         RemoteConfigLogBuffer.log("Snapshot cleared")
         notifyChanged()
@@ -327,6 +335,19 @@ internal class RemoteConfigStore(
             if (clearWhenMissing) clearSnapshot()
             return false
         }
+        // 上次落盘失败的快照还在内存里，而磁盘这份更旧：重读不能把它顶掉，
+        // 否则规则在下次拉取成功前退回旧版本；顺手补写一次。
+        val pending = unsyncedSnapshot
+        val memory = current
+        if (pending != null && memory != null && !snapshot.isNewerThan(memory)) {
+            RemoteConfigLogBuffer.log(
+                "disk v=" + snapshot.timestampMs + " (" + snapshot.hash.take(8) +
+                    ") older than unsynced memory v=" + memory.timestampMs + " (" +
+                    memory.hash.take(8) + "), keeping memory snapshot"
+            )
+            if (persistText(memory.encode(), "disk")) unsyncedSnapshot = null
+            return true
+        }
         install(snapshot, "disk")
         return true
     }
@@ -346,18 +367,25 @@ internal class RemoteConfigStore(
     }
 
     private fun persist(snapshot: RemoteConfigSnapshot, source: String) {
-        persistText(snapshot.encode(), source)
+        if (persistText(snapshot.encode(), source)) {
+            unsyncedSnapshot = null
+        } else {
+            // 落盘失败不让内存回滚：下一次提交会整体重写这份文档。但在补写成功之前，
+            // 磁盘上那份是旧的，重读时不能拿它顶掉内存里更新的快照。
+            unsyncedSnapshot = snapshot
+        }
     }
 
-    private fun persistText(text: String, source: String? = null) {
+    private fun persistText(text: String, source: String? = null): Boolean {
         try {
             storage.write(text)
+            return true
         } catch (t: Throwable) {
-            // 落盘失败不让内存回滚：下一次提交会整体重写这份文档
             RemoteConfigLogBuffer.log(
                 "[" + (source ?: "store") + "] persist FAILED: " + t.javaClass.simpleName + ": " + t.message
             )
             L.e("RemoteConfigStore", "persist failed", t)
+            return false
         }
     }
 

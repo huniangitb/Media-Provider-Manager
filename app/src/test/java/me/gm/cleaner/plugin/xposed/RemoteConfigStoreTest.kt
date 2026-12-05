@@ -25,7 +25,11 @@ class RemoteConfigStoreTest {
 
         override fun read(): String? = cache ?: text.also { cache = it }
 
+        /** 模拟落盘失败（磁盘满 / 权限被撤） */
+        var failing = false
+
         override fun write(content: String) {
+            if (failing) throw java.io.IOException("disk full")
             text = content
             cache = null
             writes++
@@ -94,6 +98,33 @@ class RemoteConfigStoreTest {
         assertEquals(2_000L, store.version)
         assertEquals("被丢弃的提交不能写盘", writesAfterPush, storage.writes)
         assertEquals(templateJson("b"), RemoteConfigSnapshot.decode(storage.text)?.content)
+    }
+
+    @Test
+    fun reloadKeepsNewerMemorySnapshotWhenPersistFailed() {
+        val storage = FakeStorage()
+        val store = RemoteConfigStore(storage)
+        store.offer(RemoteConfigStore.SOURCE_PULL, templateJson("a"), null, 1_000L)
+
+        storage.failing = true
+        assertEquals(
+            RemoteConfigStore.Result.ACCEPTED,
+            store.offer(RemoteConfigStore.SOURCE_PUSH, templateJson("b"), null, 2_000L),
+        )
+        // 落盘失败不回滚内存，但磁盘上仍是旧的
+        assertEquals(listOf("b"), store.templates.map { it.templateName })
+        assertEquals(templateJson("a"), RemoteConfigSnapshot.decode(storage.text)?.content)
+
+        // 重读磁盘不能拿旧文档把内存里更新的快照顶掉
+        assertTrue(store.reloadFromDisk())
+        assertEquals(listOf("b"), store.templates.map { it.templateName })
+        assertEquals(2_000L, store.version)
+
+        // 磁盘恢复可写后，重读时补写的是内存里那份
+        storage.failing = false
+        assertTrue(store.reloadFromDisk())
+        assertEquals(templateJson("b"), RemoteConfigSnapshot.decode(storage.text)?.content)
+        assertEquals(listOf("b"), store.templates.map { it.templateName })
     }
 
     @Test

@@ -122,8 +122,10 @@ class Templates(
      * 用户维同样在合并时裁剪：远程会把所有用户的段一起送来（发布端只做过滤不做裁剪）。
      */
     private val mergedValues: List<Template> by lazy {
+        // 远程段同样要过重定向清洗：来源是外部发布端，一条 source 落在存储根的规则
+        // 会把整个外置存储改写到同一个落点上
         val remote = remoteValues.filter { belongsToProcessUser(it) }
-            .map { it.copy(source = Template.SOURCE_REMOTE) }
+            .map { sanitizeRedirectRules(it.copy(source = Template.SOURCE_REMOTE)) }
         val remoteKeys = remote.mapTo(HashSet()) { identityKey(it) }
         remote + _values.filter { identityKey(it) !in remoteKeys }
     }
@@ -301,10 +303,13 @@ class Templates(
     }
 
     /** 同一模板快照 + 表号下的 SQL 下推条件是纯函数结果，编译一次即可复用。 */
-    internal fun getQueryFilter(templates: List<Template>, table: Int): SqlSelection? {
-        val key = IdentityListKey(templates, table)
+    internal fun getQueryFilter(
+        templates: List<Template>, table: Int, packageName: String = "",
+    ): SqlSelection? {
+        // 键里必须带包名：同一份模板对不同调用应用展开 $package 后是不同的条件
+        val key = IdentityListKey(templates, table to packageName)
         queryFilterCache[key]?.let { return it.orElse(null) }
-        val computed = QueryFilter.build(templates, table)
+        val computed = QueryFilter.build(templates, table, packageName)
         if (queryFilterCache.size >= MAX_FILTER_CACHE_SIZE) queryFilterCache.clear()
         queryFilterCache[key] = Optional.ofNullable(computed)
         return computed
@@ -370,9 +375,17 @@ class Templates(
         fun reverseMappingsForDisplay(sandboxed: Boolean): List<PathMapping> =
             if (sandboxed) emptyList() else reverseMappings
 
-        /** [applyTemplates] 的单行版：省掉一次 List 分配 */
-        fun shouldIntercept(data: String, mimeType: String?): Boolean =
-            decide(data, MimeUtils.resolveMediaType(mimeType)) ?: false
+        /**
+         * [applyTemplates] 的单行版：省掉一次 List 分配。
+         *
+         * [data] 允许为空：插入方推导不出落点路径时（DATA 缺失且补全失败），放行等于让这条写入
+         * 整条绕过规则。此时按 fail-closed 处理——只要有一层存在可能与路径无关的拒绝规则就拦下，
+         * 所有层都没有这类规则时才放行。
+         */
+        fun shouldIntercept(data: String?, mimeType: String?): Boolean {
+            if (data.isNullOrEmpty()) return scopes.any { it.hasRejectingRules }
+            return decide(data, MimeUtils.resolveMediaType(mimeType)) ?: false
+        }
 
         /** 与 [Templates.applyTemplates] 同语义：逐行按作用域从高到低裁决，无人表态即放行 */
         fun applyTemplates(dataList: List<String>, mimeTypeList: List<String>): List<Boolean> =
@@ -982,4 +995,13 @@ private class Scope(
     val hasSandbox: Boolean,
     val isGlobal: Boolean,
     val redirects: List<RedirectMapping>,
-)
+) {
+    /**
+     * 这一层是否含「与路径无关也能拒绝」的规则（沙盒 / 类型白名单 / filterPath）。
+     *
+     * 写入方的路径推导失败时没有任何路径可以拿去匹配，只有这些规则还能给出判定；
+     * 一层都不含时这条写入确实不受本层约束。
+     */
+    val hasRejectingRules: Boolean =
+        hasSandbox || entries.any { it.permittedTypes != null || it.filters.isNotEmpty() }
+}

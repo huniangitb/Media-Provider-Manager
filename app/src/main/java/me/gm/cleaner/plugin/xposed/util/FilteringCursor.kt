@@ -35,6 +35,7 @@ internal class FilteringCursor(
     cursor: Cursor,
     private val templates: List<Template>,
     private val table: Int,
+    private val packageName: String = "",
 ) : CursorWrapper(cursor) {
 
     private val dataIndex = cursor.getColumnIndex(FileColumns.DATA)
@@ -96,7 +97,7 @@ internal class FilteringCursor(
             val data = if (dataIndex >= 0) super.getString(dataIndex) else null
             val mimeType = if (mimeTypeIndex >= 0) super.getString(mimeTypeIndex) else null
             val mediaType = if (mediaTypeIndex >= 0) super.getInt(mediaTypeIndex) else null
-            QueryFilter.rejectsSample(templates, table, data, mimeType, mediaType)
+            QueryFilter.rejectsSample(templates, table, data, mimeType, mediaType, packageName)
         }
         visiblePositions = positions
         position = -1

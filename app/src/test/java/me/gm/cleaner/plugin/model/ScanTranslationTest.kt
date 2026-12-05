@@ -52,6 +52,24 @@ class ScanTranslationTest {
     }
 
     @Test
+    fun fallbackPrefixIsStrippedBeforeComparingReasons() {
+        // 本地降级把原因写成 fallback_local:<原因>；按常量比较（跳过 denied / missing）前必须剥掉前缀
+        assertEquals(
+            ScanTranslation.REASON_MISSING_TARGET,
+            ScanTranslation.reasonCode("fallback_local:missing"),
+        )
+        assertEquals(ScanTranslation.REASON_DENIED, ScanTranslation.reasonCode("fallback_local:denied"))
+        assertEquals(
+            ScanTranslation.REASON_REDIRECT,
+            ScanTranslation.reasonCode(ScanTranslation.REASON_REDIRECT),
+        )
+        assertEquals(
+            ScanTranslation.REASON_FALLBACK_LOCAL,
+            ScanTranslation.reasonCode(ScanTranslation.REASON_FALLBACK_LOCAL),
+        )
+    }
+
+    @Test
     fun blankPathIsNeverRewritten() {
         val decision = ScanTranslation.decide("", real, readOnly = false, targetExists = true)
         assertEquals("", decision.path)

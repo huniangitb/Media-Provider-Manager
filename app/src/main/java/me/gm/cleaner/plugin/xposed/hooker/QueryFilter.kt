@@ -17,6 +17,7 @@
 package me.gm.cleaner.plugin.xposed.hooker
 
 import android.provider.MediaStore.Files.FileColumns
+import me.gm.cleaner.plugin.model.RulePattern
 import me.gm.cleaner.plugin.model.Template
 import me.gm.cleaner.plugin.model.Templates
 import me.gm.cleaner.plugin.model.sandboxDisabledByExplicitTemplate
@@ -63,7 +64,7 @@ internal object QueryFilter {
      *
      * [table] 来自 MediaProvider 的 matchUri，不同表的列能力不同（见 [capabilitiesFor]）。
      */
-    fun build(templates: List<Template>, table: Int): SqlSelection? {
+    fun build(templates: List<Template>, table: Int, packageName: String = ""): SqlSelection? {
         if (templates.isEmpty()) return null
         val capabilities = capabilitiesFor(table)
         // 未纳入映射的表（genres/albums/artists 等元数据表）：路径与媒体类型都表达不了。
@@ -75,7 +76,7 @@ internal object QueryFilter {
                 null
             }
         }
-        val scopes = scopeFilters(templates, capabilities)
+        val scopes = scopeFilters(templates, capabilities, packageName)
         val clause = keepCondition(scopes) ?: return null
         // 整份模板全拒（沙盒且没有 allowPaths / 固定类型表不允许该类型）时退化成常量 false
         if (clause.clause == DENY_ALL) {
@@ -176,6 +177,7 @@ internal object QueryFilter {
         data: String?,
         mimeType: String?,
         mediaType: Int?,
+        packageName: String = "",
     ): Boolean {
         if (templates.isEmpty()) return false
         val capabilities = capabilitiesFor(table)
@@ -183,18 +185,20 @@ internal object QueryFilter {
         if (capabilities == null) return isSandboxEffective(templates)
         val mediaTypeValue = mediaType ?: MimeUtils.resolveMediaType(mimeType)
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
-        val redirectTargets = templates.flatMap { it.redirectRules.orEmpty() }
-            .map { resolveRulePath(it.target) }
+        val redirectTargets = compileRules(
+            templates.flatMap { it.redirectRules.orEmpty().map { rule -> rule.target } },
+            packageName,
+        )
+        val rowPath = data ?: ""
+        val hasRowPath = data != null
         // 与 [build] 同一套作用域顺序：由高到低，第一个表态的作用域决定结果
         for (scope in templates.scopedGroups()) {
-            val allowListed = capabilities.hasDataColumn && data != null &&
-                    scope.any { template ->
-                        template.allowPaths.orEmpty().any { containsPath(it, data) }
-                    }
+            val allowListed = capabilities.hasDataColumn && hasRowPath &&
+                    scope.any { it.allowPaths.orEmpty().anyMatches(rowPath, packageName) }
             if (allowListed) return false
             val globalScope = scope.any { it.applyToApp?.contains("*") == true }
             if (scope.any { it.enableSandbox } && !(globalScope && globalSandboxOverridden) &&
-                redirectTargets.none { containsPath(it, data) }
+                (!hasRowPath || redirectTargets.none { matchesRule(it, rowPath) })
             ) {
                 return true
             }
@@ -212,8 +216,8 @@ internal object QueryFilter {
 
                     else -> false
                 }
-                typeRejected || (capabilities.hasDataColumn &&
-                        template.filterPath.orEmpty().any { containsPath(it, data) })
+                typeRejected || (capabilities.hasDataColumn && hasRowPath &&
+                        template.filterPath.orEmpty().anyMatches(rowPath, packageName))
             }
             if (rejected) return true
         }
@@ -233,12 +237,13 @@ internal object QueryFilter {
      * 去掉结尾分隔符、折叠 `.`/`..` 与重复分隔符。
      * 单元测试环境下 [FileUtils.externalStorageDirPath] 可能取不到值，退回默认存储根。
      */
-    internal fun resolveRulePath(path: String): String {
-        val absolute = if (STORAGE_PATH_REGEX.containsMatchIn(path)) {
-            path
+    internal fun resolveRulePath(path: String, packageName: String = ""): String {
+        val expanded = expandRuleVars(path, packageName)
+        val absolute = if (STORAGE_PATH_REGEX.containsMatchIn(expanded)) {
+            expanded
         } else {
             val root = storageRoot.trimEnd('/')
-            val cleaned = path.trimStart('/')
+            val cleaned = expanded.trimStart('/')
             if (cleaned == USER_ROOT_TOKEN || cleaned.startsWith("$USER_ROOT_TOKEN/")) {
                 "$root/${cleaned.removePrefix(USER_ROOT_TOKEN).trimStart('/')}"
             } else {
@@ -248,6 +253,83 @@ internal object QueryFilter {
         return FileUtils.normalizePath(absolute)
     }
 
+    /**
+     * 一条规则路径的编译结果。
+     *
+     * 字面路径按「目录及其子项」匹配；模式路径（`*` / `?` / `[...]`）按整条路径整体匹配，
+     * 与 [RulePattern] 的 fnmatch 口径一致。SQL 侧字面路径用 LIKE、模式路径用 GLOB 表达。
+     */
+    private class PathRule(val resolved: String, val glob: String?, val regex: Regex?)
+
+    private fun compileRules(raws: List<String>, packageName: String): List<PathRule> =
+        raws.mapNotNull { compileRule(it, packageName) }.distinctBy { it.resolved }
+
+    /**
+     * 编译一条规则路径；null 表示这条规则不参与过滤。
+     *
+     * 展开变量后仍留有变量引用的规则没有取值来源，与 [RuleSnapshot] 的「不支持」同口径：
+     * 整条丢弃，而不是退化成字面路径——字面比较永远不命中，等于让这条规则悄悄放行。
+     */
+    private fun compileRule(raw: String, packageName: String): PathRule? {
+        if (raw.isEmpty()) return null
+        val expanded = expandRuleVars(raw, packageName)
+        if ('$' in expanded && VAR_REF_REGEX.containsMatchIn(expanded)) return null
+        val resolved = resolveRulePath(expanded)
+        return if (RulePattern.isPattern(resolved)) {
+            PathRule(resolved, toGlob(resolved), RulePattern.toRegex(resolved))
+        } else {
+            PathRule(resolved, null, null)
+        }
+    }
+
+    /**
+     * fnmatch 模式 → SQLite GLOB 模式。
+     *
+     * GLOB 与本项目的 fnmatch 口径几乎重合：`*` 同样跨分隔符、`?` 单字符、`[...]` 字符类。
+     * 差异有两处：取反只认 `^`，且没有转义符——字面 `*` / `?` / `[` 要写成
+     * `[*]` / `[?]` / `[[]`。未闭合的 `[` 按字面量处理，与 [RulePattern.toRegex] 一致。
+     */
+    private fun toGlob(pattern: String): String = buildString(pattern.length) {
+        var index = 0
+        while (index < pattern.length) {
+            when (val character = pattern[index]) {
+                '*' -> {
+                    append('*')
+                    index++
+                }
+
+                '?' -> {
+                    append('?')
+                    index++
+                }
+
+                '[' -> {
+                    val close = pattern.indexOf(']', index + 1)
+                    if (close <= index + 1) {
+                        append("[[]")
+                        index++
+                    } else {
+                        val inner = pattern.substring(index + 1, close)
+                        append('[')
+                        if (inner.startsWith("!")) append('^').append(inner.substring(1))
+                        else append(inner)
+                        append(']')
+                        index = close + 1
+                    }
+                }
+
+                else -> {
+                    append(character)
+                    index++
+                }
+            }
+        }
+    }
+
+    /** `$package` / `${package}` → 调用方包名；包名未知时原样保留，由 [compileRule] 判为不支持 */
+    private fun expandRuleVars(raw: String, packageName: String): String =
+        if (packageName.isEmpty() || '$' !in raw) raw else raw.replace(PACKAGE_VAR_REGEX, packageName)
+
     private val storageRoot: String by lazy {
         runCatching { FileUtils.externalStorageDirPath }
             .getOrNull()
@@ -256,37 +338,42 @@ internal object QueryFilter {
     }
 
     /** allowPaths：命中的行放行（OR 关系） */
-    private fun allowConditions(templates: List<Template>): List<Condition> =
-        templates.asSequence()
-            .flatMap { it.allowPaths.orEmpty().asSequence() }
-            .map { resolveRulePath(it) }
-            .distinct()
-            .map { underCondition(it) }
-            .toList()
+    private fun allowConditions(templates: List<Template>, packageName: String): List<Condition> =
+        compileRules(templates.flatMap { it.allowPaths.orEmpty() }, packageName).map(::underCondition)
 
-    /** 行位于 [path] 之下（含自身，目录边界匹配，忽略 ASCII 大小写） */
-    private fun underCondition(path: String): Condition =
-        if (path == ROOT_PATH) {
-            Condition("(${FileColumns.DATA} IS NOT NULL)")
-        } else {
-            Condition(
+    /** 行位于规则路径之内：字面条目按目录边界，模式条目按整条路径整体匹配 */
+    private fun underCondition(rule: PathRule): Condition =
+        when {
+            rule.glob != null -> Condition(
+                clause = "(${FileColumns.DATA} IS NOT NULL AND " +
+                        "LOWER(${FileColumns.DATA}) GLOB LOWER(?))",
+                arguments = listOf(rule.glob),
+            )
+
+            rule.resolved == ROOT_PATH -> Condition("(${FileColumns.DATA} IS NOT NULL)")
+            else -> Condition(
                 clause = "(${FileColumns.DATA} IS NOT NULL AND " +
                         "(LOWER(${FileColumns.DATA}) = LOWER(?) OR " +
                         "LOWER(${FileColumns.DATA}) LIKE LOWER(?) ESCAPE '\\'))",
-                arguments = listOf(path, escapeLike(path) + CHILD_PATTERN_SUFFIX),
+                arguments = listOf(rule.resolved, escapeLike(rule.resolved) + CHILD_PATTERN_SUFFIX),
             )
         }
 
-    /** 行不在 [path] 之下：filterPath 的「不拒绝」条件 */
-    private fun notUnderCondition(path: String): Condition =
-        if (path == ROOT_PATH) {
-            Condition("(${FileColumns.DATA} IS NULL)")
-        } else {
-            Condition(
+    /** 行不在规则路径之内：filterPath 的「不拒绝」条件 */
+    private fun notUnderCondition(rule: PathRule): Condition =
+        when {
+            rule.glob != null -> Condition(
+                clause = "(${FileColumns.DATA} IS NULL OR " +
+                        "LOWER(${FileColumns.DATA}) NOT GLOB LOWER(?))",
+                arguments = listOf(rule.glob),
+            )
+
+            rule.resolved == ROOT_PATH -> Condition("(${FileColumns.DATA} IS NULL)")
+            else -> Condition(
                 clause = "(${FileColumns.DATA} IS NULL OR " +
                         "(LOWER(${FileColumns.DATA}) != LOWER(?) AND " +
                         "LOWER(${FileColumns.DATA}) NOT LIKE LOWER(?) ESCAPE '\\'))",
-                arguments = listOf(path, escapeLike(path) + CHILD_PATTERN_SUFFIX),
+                arguments = listOf(rule.resolved, escapeLike(rule.resolved) + CHILD_PATTERN_SUFFIX),
             )
         }
 
@@ -296,10 +383,19 @@ internal object QueryFilter {
             .takeIf { it.isNotEmpty() && it != ALL_MEDIA_TYPES }
             ?.toList()
 
+    /**
+     * 规则是否命中某一行：与 [RulePattern.matches] 同口径——字面条目按目录边界比较，
+     * 模式条目按整条路径整体匹配。
+     */
+    private fun matchesRule(rule: PathRule, data: String): Boolean =
+        if (rule.regex != null) rule.regex.matches(data) else containsPath(rule.resolved, data)
+
+    private fun List<String>.anyMatches(data: String, packageName: String): Boolean =
+        any { raw -> compileRule(raw, packageName)?.let { matchesRule(it, data) } ?: false }
+
     /** 与 SQL 的 LIKE 保持一致的路径包含判断（目录边界、ASCII 大小写折叠） */
-    private fun containsPath(rulePath: String, data: String?): Boolean {
-        if (data == null) return false
-        val parent = asciiLower(resolveRulePath(rulePath))
+    private fun containsPath(rulePath: String, data: String): Boolean {
+        val parent = asciiLower(rulePath)
         if (parent == ROOT_PATH) return true
         val child = asciiLower(data)
         return child == parent || child.startsWith("$parent/")
@@ -380,20 +476,21 @@ internal object QueryFilter {
 
     /** 按作用域优先级分组编译：应用专属模板在前，全局模板在后 */
     private fun scopeFilters(
-        templates: List<Template>, capabilities: TableCapabilities
+        templates: List<Template>, capabilities: TableCapabilities, packageName: String,
     ): List<ScopeFilter> {
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
         // 沙盒里真实文件躺在 redirect 的落点上，改写到 source 只是展示层的事：
         // 命中落点的行照常放行，源路径本身不因此变成可访问目录
         val redirectTargets = if (capabilities.hasDataColumn) {
-            templates.flatMap { it.redirectRules.orEmpty() }
-                .map { resolveRulePath(it.target) }
-                .distinct()
+            compileRules(
+                templates.flatMap { it.redirectRules.orEmpty().map { rule -> rule.target } },
+                packageName,
+            )
         } else {
             emptyList()
         }
         return templates.scopedGroups().map { group ->
-            compileScope(group, capabilities, globalSandboxOverridden, redirectTargets)
+            compileScope(group, capabilities, globalSandboxOverridden, redirectTargets, packageName)
         }
     }
 
@@ -401,10 +498,11 @@ internal object QueryFilter {
         templates: List<Template>,
         capabilities: TableCapabilities,
         globalSandboxOverridden: Boolean,
-        redirectTargets: List<String>,
+        redirectTargets: List<PathRule>,
+        packageName: String,
     ): ScopeFilter {
         val allows = if (capabilities.hasDataColumn) {
-            val allowed = allowConditions(templates).toMutableList()
+            val allowed = allowConditions(templates, packageName).toMutableList()
             // 沙盒只挡非落点行：落点下的行属于 redirect 的正常落盘区
             if (templates.any { it.enableSandbox } &&
                 !(templates.any { it.applyToApp?.contains("*") == true } && globalSandboxOverridden)
@@ -437,9 +535,7 @@ internal object QueryFilter {
                 }
             }
             if (capabilities.hasDataColumn) {
-                template.filterPath.orEmpty()
-                    .map { resolveRulePath(it) }
-                    .distinct()
+                compileRules(template.filterPath.orEmpty(), packageName)
                     .forEach { keep += notUnderCondition(it) }
             }
         }
@@ -478,6 +574,12 @@ internal object QueryFilter {
     private const val MEDIA_TYPE_AUDIO = 2
     private const val MEDIA_TYPE_VIDEO = 3
     private const val MEDIA_TYPE_PLAYLIST = 4
+
+    /** 框架支持、管理端能还原的变量：`$package` 与 `${package}`，与 Template 侧保持同一条正则 */
+    private val PACKAGE_VAR_REGEX = Regex("[$](?:[{]package[}]|package)")
+
+    /** 任意变量引用：展开后仍有它，说明这条规则没有取值来源，不能当字面路径比较 */
+    private val VAR_REF_REGEX = Regex("[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?")
 
     private const val DENY_ALL = "0"
     private const val ROOT_PATH = "/"

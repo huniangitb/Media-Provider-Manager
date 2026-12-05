@@ -937,6 +937,49 @@ class TemplatesTest {
         assertFalse(byName.getValue("explicit").enableSandbox)
     }
 
+    // --------------------------------------------- 远程段的重定向清洗
+
+    @Test
+    fun remoteRedirectCoveringStorageRootIsDropped() {
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    name = "remote-root",
+                    apps = listOf("*"),
+                    redirectRules = listOf(Template.RedirectRule(source = "?", target = "/Private")),
+                    globalInject = true,
+                ),
+            ),
+        )
+        // 远程段也是外部数据：source 落在存储根会把整份外置存储改写到同一个落点
+        assertEquals(
+            "$root/DCIM/a.jpg",
+            templates.resolveRedirect("$root/DCIM/a.jpg", "com.app.a"),
+        )
+    }
+
+    @Test
+    fun remoteRedirectToSubdirectorySurvivesSanitizing() {
+        val templates = Templates(
+            null,
+            remoteValues = listOf(
+                remoteTemplate(
+                    name = "remote-sub",
+                    apps = listOf("*"),
+                    redirectRules = listOf(
+                        Template.RedirectRule(source = "/DCIM", target = "/Private"),
+                    ),
+                    globalInject = true,
+                ),
+            ),
+        )
+        assertEquals(
+            "$root/Private/a.jpg",
+            templates.resolveRedirect("$root/DCIM/a.jpg", "com.app.a"),
+        )
+    }
+
     @Test
     fun snapshotOverloadsMatchPackageLookup() {
         val templates = load(scopedRedirects)

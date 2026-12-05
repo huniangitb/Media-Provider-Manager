@@ -539,13 +539,31 @@ class ManagerService : IManagerService.Stub() {
         ) as? PackageInfo
     }
 
+    /**
+     * 远程模板的数组原文（不含版本化封装）。
+     *
+     * 磁盘上的远程配置是 `{"schema":…,"content":{"body":"[…]"},"switches":…}` 这样的文档，
+     * 整份文本不是模板数组：把它当 JSONArray 解析会抛异常，合并时远程段就整段消失，
+     * 应用列表的规则数、编辑与移除、备份、写入过滤会一起失真。
+     * 优先取已经装进内存的快照（它保存的就是解码后的数组原文），没有快照时再解码磁盘文档。
+     */
+    private fun remoteTemplatesJson(): String? =
+        remoteConfigStore?.content ?: remoteSp?.read()?.let { text ->
+            try {
+                RemoteConfigSnapshot.decode(text)?.content
+            } catch (e: Exception) {
+                L.e("ManagerService", "remote snapshot decode failed", e)
+                null
+            }
+        }
+
     override fun readSp(who: Int): String? {
         enforceCallerPermission()
         return when (who) {
             SpIdentifiers.ROOT_PREFERENCES -> rootSp.read()
             SpIdentifiers.TEMPLATE_PREFERENCES -> {
                 val local = ruleSp.read()
-                val remote = remoteSp?.read()
+                val remote = remoteTemplatesJson()
                 if (remote.isNullOrBlank()) local else mergeTemplates(local, remote)
             }
             SpIdentifiers.REMOTE_PREFERENCES -> remoteSp?.read()
@@ -566,8 +584,8 @@ class ManagerService : IManagerService.Stub() {
                 recordWriter?.setEnabled(usageRecordPreferenceEnabled())
             }
             SpIdentifiers.TEMPLATE_PREFERENCES -> {
-                // 过滤：只将本地模板写入 rule 文件，远程模板保留在 rule_remote
-                val remoteJson = remoteSp?.read()
+                // 过滤：只将本地模板写入 rule 文件，远程模板保留在远程文档里
+                val remoteJson = remoteTemplatesJson()
                 val filtered = if (!remoteJson.isNullOrBlank()) {
                     val localBefore = ruleSp.read()
                     // 键是「名 + 用户号」：只按名字过滤会把工作资料里同名的一段连带挡掉

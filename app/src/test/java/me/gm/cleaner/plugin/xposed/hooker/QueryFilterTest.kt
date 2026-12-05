@@ -558,6 +558,134 @@ class QueryFilterTest {
         assertEquals(6, filter.arguments.size)
     }
 
+    @Test
+    fun wildcardHideRuleCompilesToGlobAndRejectsWholePathMatches() {
+        val templates = listOf(template(filterPath = listOf("/DCIM/*")))
+        val filter = QueryFilter.build(templates, MediaTables.FILES)!!
+
+        assertTrue(filter.clause.contains("GLOB LOWER(?)"))
+        assertEquals(listOf("/storage/emulated/0/DCIM/*"), filter.arguments)
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        // 模式按整条路径整体匹配，* 可以跨越分隔符
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM/sub/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        // 同前缀的兄弟目录不构成整条路径匹配
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM2/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM", "image/jpeg", 1,
+            ),
+        )
+    }
+
+    @Test
+    fun wildcardRulesKeepSingleCharacterAndCharacterClassSemantics() {
+        val templates = listOf(template(filterPath = listOf("?/DCIM/IMG_??.jpg", "?/Music/[abc]*")))
+        val filter = QueryFilter.build(templates, MediaTables.FILES)!!
+
+        assertEquals(
+            listOf("/storage/emulated/0/DCIM/IMG_??.jpg", "/storage/emulated/0/Music/[abc]*"),
+            filter.arguments,
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM/IMG_01.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/DCIM/IMG_001.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/Music/b-track.mp3", "audio/mpeg", 2,
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/Music/d-track.mp3", "audio/mpeg", 2,
+            ),
+        )
+    }
+
+    @Test
+    fun negatedCharacterClassesCompileToGlobNegation() {
+        val filter = QueryFilter.build(
+            listOf(template(filterPath = listOf("/Music/[!a]*"))),
+            MediaTables.FILES,
+        )!!
+
+        assertEquals(listOf("/storage/emulated/0/Music/[^a]*"), filter.arguments)
+    }
+
+    @Test
+    fun wildcardAllowPathsLetMatchingRowsThrough() {
+        val templates = listOf(
+            template(enableSandbox = true, allowPaths = listOf("/Pictures/*.jpg")),
+        )
+
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/Pictures/a.jpg", "image/jpeg", 1,
+            ),
+        )
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES, "/storage/emulated/0/Pictures/a.png", "image/png", 1,
+            ),
+        )
+    }
+
+    @Test
+    fun packageVariableExpandsWithTheCallingPackage() {
+        val rule = "?/Android/data/\$package/*"
+        val templates = listOf(template(filterPath = listOf(rule)))
+
+        // 包名未知时这条规则没有取值来源：与 RuleSnapshot 一样按「不支持」整条丢弃
+        assertNull(QueryFilter.build(templates, MediaTables.FILES))
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES,
+                "/storage/emulated/0/Android/data/com.example.app/files/a.jpg", "image/jpeg", 1,
+            ),
+        )
+
+        val filter = QueryFilter.build(templates, MediaTables.FILES, "com.example.app")!!
+        assertEquals(listOf("/storage/emulated/0/Android/data/com.example.app/*"), filter.arguments)
+        assertTrue(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES,
+                "/storage/emulated/0/Android/data/com.example.app/files/a.jpg", "image/jpeg", 1,
+                "com.example.app",
+            ),
+        )
+        assertFalse(
+            QueryFilter.rejectsSample(
+                templates, MediaTables.FILES,
+                "/storage/emulated/0/Android/data/other.app/files/a.jpg", "image/jpeg", 1,
+                "com.example.app",
+            ),
+        )
+
+        // 同层里不带变量的规则照常生效，不会被「不支持」的那条拖累
+        val mixed = listOf(template(filterPath = listOf("/Private", rule)))
+        assertEquals(
+            listOf("/storage/emulated/0/Private", "/storage/emulated/0/Private/%"),
+            QueryFilter.build(mixed, MediaTables.FILES)!!.arguments,
+        )
+    }
     /** 顶层（括号外）出现 OR 说明条件没有被整体括起来，会被 SQL 的 AND 优先级拆开 */
     private fun hasTopLevelOr(clause: String): Boolean {
         var depth = 0

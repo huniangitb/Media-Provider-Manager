@@ -190,7 +190,7 @@ class InsertHooker(
                         callingPkg,
                         match,
                         OP_INSERT,
-                        listOf(data),
+                        listOf(data.orEmpty()),
                         listOf(mimeType),
                         listOf(shouldIntercept)
                     )

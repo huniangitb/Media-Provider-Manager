@@ -24,6 +24,7 @@ import me.gm.cleaner.plugin.model.Templates
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.NativeEventBridge
 import me.gm.cleaner.plugin.xposed.OnFuseEventListener
+import me.gm.cleaner.plugin.xposed.util.FileUtils
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
@@ -355,11 +356,13 @@ class FuseEventBridge(
                 errorCount.incrementAndGet()
                 continue
             }
-            if (decision.reason == ScanTranslation.REASON_DENIED ||
-                decision.reason == ScanTranslation.REASON_MISSING_TARGET
+            // 本地降级的原因带 fallback_local: 前缀，比较前先剥掉，否则该跳过的照样扫
+            val reason = ScanTranslation.reasonCode(decision.reason)
+            if (reason == ScanTranslation.REASON_DENIED ||
+                reason == ScanTranslation.REASON_MISSING_TARGET
             ) {
                 skipCount.incrementAndGet()
-                if (L.isDebug) L.d("FuseEvent", "skip scan(${decision.reason}): ${request.path}")
+                if (L.isDebug) L.d("FuseEvent", "skip scan($reason): ${request.path}")
                 continue
             }
             throttle()
@@ -383,6 +386,13 @@ class FuseEventBridge(
     private fun scanParentOf(request: ScanDebouncer.Request) {
         val resolved = resolvePath(request)
         val dir = parentOf(resolved)
+        // 源路径就在存储根下时，它的父目录是整个外置存储：扫它等于全盘重建索引，
+        // 为清掉一条幽灵行付这个代价不划算，交给系统自己的目录扫描。
+        if (isStorageRootOrAbove(dir)) {
+            skipCount.incrementAndGet()
+            if (L.isDebug) L.d("FuseEvent", "scan parent skipped, storage root: $dir")
+            return
+        }
         throttle()
         val ok = scanner(dir)
         scanCount.incrementAndGet()
@@ -487,6 +497,20 @@ class FuseEventBridge(
         put("lastError", lastError)
         put("cache", JSONObject(queryClient.cache.statsJson()))
     }.toString()
+
+    /** [path] 是外置存储根或它的上级目录（"/"、"/storage"、"/storage/emulated"） */
+    private fun isStorageRootOrAbove(path: String): Boolean {
+        val normalized = path.trimEnd('/').ifEmpty { "/" }
+        if (normalized == "/" || normalized == "/storage" || normalized == "/storage/emulated") {
+            return true
+        }
+        val root = runCatching { FileUtils.externalStorageDirPath }
+            .getOrNull()
+            ?.trimEnd('/')
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+        return normalized == root || root.startsWith("$normalized/")
+    }
 
     private fun parentOf(path: String): String {
         val normalized = path.trimEnd('/')

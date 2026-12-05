@@ -42,6 +42,19 @@ object ScanTranslation {
     /** 本次是本地规则降级的结果（前缀，后接具体原因，如 fallback_local:redirect）。 */
     const val REASON_FALLBACK_LOCAL = "fallback_local"
 
+    /**
+     * 去掉降级前缀，只留判定本身。
+     *
+     * 调用方比较原因（例如"跳过 denied / missing"）时必须用这个结果：带前缀的串与
+     * 常量不相等，会让该跳过的路径照样送去扫描。
+     */
+    fun reasonCode(reason: String): String =
+        if (reason.startsWith(REASON_FALLBACK_LOCAL + ":")) {
+            reason.substring(REASON_FALLBACK_LOCAL.length + 1)
+        } else {
+            reason
+        }
+
     /** daemon 明确表示「不认识该路径 / 无规则」（ok=0）。 */
     const val REASON_NO_RULE = "no_rule"
 

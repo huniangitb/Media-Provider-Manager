@@ -135,7 +135,7 @@ class QueryHooker(
         // 关键顺序：过滤条件必须在 getQueryBuilder / 分页之前合进 Bundle，
         // 这样 MediaProvider 的 LIMIT/OFFSET 作用在「已过滤」的结果集上，
         // 而不是像旧的 FilteredCursor 那样先分页再丢行（漏行、页长不足）。
-        val sqlFilter = templates.getQueryFilter(scopedTemplates, table)
+        val sqlFilter = templates.getQueryFilter(scopedTemplates, table, callingPkg)
         val unfilteredQuery = if (sqlFilter == null) query else Bundle(query)
         if (sqlFilter != null) {
             val merged = QueryFilter.merge(
@@ -178,8 +178,23 @@ class QueryHooker(
         val qb = callGetQueryBuilder(thisObj, TYPE_QUERY, table, uri, query, honoredArgs)
 
         if (qb == null) {
-            L.e("QueryHooker", "QueryBuilder is null (getQueryBuilder reflection failed), skipping hook logic and recording. uri=$uri, callingPackage=$callingPkg")
-            return chain.proceed()
+            // 反射没拿到 QueryBuilder：查询条件已经合进 Bundle，但走不到自己执行的路径。
+            // 退回原始查询等于把本次的规则过滤整份丢掉，所以这里和 qb.query 失败一样
+            // 退到「不过滤的查询 + 结果集行级过滤」，代价只是分页精度。
+            L.e("QueryHooker", "QueryBuilder is null (getQueryBuilder reflection failed), filtering the result set instead. uri=$uri, callingPackage=$callingPkg")
+            if (sqlFilter == null) return chain.proceed()
+            val fallbackArgs = chain.getArgs().toMutableList()
+            if (fallbackArgs.size < 3) return chain.proceed()
+            fallbackArgs[1] = dataProjection
+            fallbackArgs[2] = unfilteredQuery
+            val unfiltered = try {
+                chain.proceed(fallbackArgs.toTypedArray()) as? Cursor
+            } catch (t: Throwable) {
+                L.e("QueryHooker", "row filtering fallback failed", t)
+                null
+            } ?: return chain.proceed()
+            val filtered = FilteringCursor(unfiltered, scopedTemplates, table, callingPkg)
+            return if (redirectMappings.isNotEmpty()) RedirectCursorWrapper(filtered, redirectMappings) else filtered
         }
 
         val c = executeQuery(service, qb, helper, table, uri, query, dataProjection, signal)
@@ -202,7 +217,7 @@ class QueryHooker(
                 L.e("QueryHooker", "row filtering fallback failed", t)
                 null
             } ?: return chain.proceed()
-            val filtered = FilteringCursor(unfiltered, scopedTemplates, table)
+            val filtered = FilteringCursor(unfiltered, scopedTemplates, table, callingPkg)
             return if (redirectMappings.isNotEmpty()) RedirectCursorWrapper(filtered, redirectMappings) else filtered
         }
 
@@ -306,7 +321,7 @@ class QueryHooker(
                 mimeType = rows.map { it.mimeType },
                 intercepted = rows.map { row ->
                     filterApplied && QueryFilter.rejectsSample(
-                        scopedTemplates, table, row.data, row.mimeType, row.mediaType,
+                        scopedTemplates, table, row.data, row.mimeType, row.mediaType, callingPkg,
                     )
                 },
                 sampleKind = if (sample != null) RecordPolicy.SAMPLE_DETAILS else RecordPolicy.SAMPLE_NONE,

@@ -39,6 +39,9 @@ interface MediaProviderHooker {
     companion object {
         private val isQueryBuilderResolved = AtomicReference<Boolean>(false)
 
+        /** 解析失败的候选签名只打一次：之后每次查询都会重试解析，日志不能跟着刷 */
+        private val queryBuilderFailureLogged = AtomicReference<Boolean>(false)
+
         /**
          * getQueryBuilder 的解析结果：方法 + 调用它需要的形状信息。
          *
@@ -222,8 +225,12 @@ interface MediaProviderHooker {
             }
             if (method != null) {
                 dlog("Resolved getQueryBuilder: $method")
-            } else {
-                // 失败时打印所有候选签名，便于现场诊断
+                // 只有解析成功才认定「已解析」：一次失败就置位会让本进程之后的每次查询
+                // 都拿不到 QueryBuilder，过滤只能永远走行级兜底
+                isQueryBuilderResolved.set(true)
+            } else if (!queryBuilderFailureLogged.get()) {
+                // 失败时打印所有候选签名，便于现场诊断；解析允许后续查询重试，日志不能跟着刷
+                queryBuilderFailureLogged.set(true)
                 L.e("MediaProviderHooker", "Failed to resolve getQueryBuilder on ${clazz.name}. Candidates:")
                 if (methods.isEmpty()) {
                     L.e("MediaProviderHooker", "  (no getQueryBuilder found in class hierarchy)")
@@ -234,7 +241,6 @@ interface MediaProviderHooker {
                     }
                 }
             }
-            isQueryBuilderResolved.set(true)
         }
     }
 
