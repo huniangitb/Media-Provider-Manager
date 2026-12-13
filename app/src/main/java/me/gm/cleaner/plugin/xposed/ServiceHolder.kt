@@ -34,6 +34,8 @@ class ServiceHolder(private val factory: (Context) -> ManagerService) {
 
     @Volatile
     private var instance: ManagerService? = null
+    private var retired = false
+    private var starting = false
 
     /** 已经建好的服务（可能为 null）；热加载前用它来退休旧实例 */
     fun current(): ManagerService? = instance
@@ -48,19 +50,25 @@ class ServiceHolder(private val factory: (Context) -> ManagerService) {
         instance?.let { return it }
         synchronized(this) {
             instance?.let { return it }
+            check(!retired) { "Service generation retired" }
+            check(!starting) { "Recursive service startup" }
             val available = context ?: throw IllegalStateException("context is unavailable")
-            return factory(available).also { instance = it }
+            starting = true
+            try {
+                return factory(available).also { instance = it }
+            } finally {
+                starting = false
+            }
         }
     }
 
     /** 热加载 / 进程退出：停掉服务持有的后台线程、文件句柄与 binder 回调 */
     fun shutdown() {
-        synchronized(this) {
-            instance?.let { service ->
-                runCatching { service.close() }
-                    .onFailure { android.util.Log.e("MPM", "ServiceHolder: failed to close service", it) }
-            }
-            instance = null
-        }
+        val service = synchronized(this) {
+            retired = true
+            instance.also { instance = null }
+        } ?: return
+        runCatching { service.close() }
+            .onFailure { android.util.Log.e("MPM", "ServiceHolder: failed to close service", it) }
     }
 }

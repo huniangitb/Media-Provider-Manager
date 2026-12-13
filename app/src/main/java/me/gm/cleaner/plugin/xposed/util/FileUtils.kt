@@ -63,10 +63,15 @@ object FileUtils {
 
     private const val DEFAULT_EXTERNAL_STORAGE = "/storage/emulated/0"
     val androidDir: File = File(externalStorageDirPath, "Android")
-    val standardDirs: Array<String>
-        @Suppress("UNCHECKED_CAST")
-        @SuppressLint("SoonBlockedPrivateApi")
-        get() = Environment::class.java
-            .getDeclaredField("STANDARD_DIRECTORIES")
-            .apply { isAccessible = true }[null] as Array<String>
+    @get:SuppressLint("SoonBlockedPrivateApi")
+    val standardDirs: List<String> by lazy {
+        runCatching {
+            val dirs = Environment::class.java.getDeclaredField("STANDARD_DIRECTORIES")
+                .apply { isAccessible = true }[null] as Array<*>
+            dirs.filterIsInstance<String>().filter { it.isNotBlank() }.ifEmpty { null }
+        }.getOrNull() ?: listOf(
+            "Music", "Podcasts", "Ringtones", "Alarms", "Notifications", "Pictures",
+            "Movies", "Download", "DCIM", "Documents", "Audiobooks", "Recordings",
+        )
+    }
 }

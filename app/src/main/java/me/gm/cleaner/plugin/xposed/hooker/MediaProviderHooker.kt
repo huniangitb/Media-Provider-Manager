@@ -25,7 +25,8 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicReference
+import android.content.ContentProvider
+import java.util.function.Consumer
 
 interface MediaProviderHooker {
     /**
@@ -37,10 +38,6 @@ interface MediaProviderHooker {
     val invokers: InvokerCache
 
     companion object {
-        private val isQueryBuilderResolved = AtomicReference<Boolean>(false)
-
-        /** 解析失败的候选签名只打一次：之后每次查询都会重试解析，日志不能跟着刷 */
-        private val queryBuilderFailureLogged = AtomicReference<Boolean>(false)
 
         /**
          * getQueryBuilder 的解析结果：方法 + 调用它需要的形状信息。
@@ -57,8 +54,21 @@ interface MediaProviderHooker {
             val uriSecond: Boolean,
         )
 
-        @Volatile
-        var queryBuilderPlan: QueryBuilderPlan? = null
+        private val builderPlans = ConcurrentHashMap<Class<*>, Optional<QueryBuilderPlan>>()
+
+        internal fun builderPlan(methods: List<Method>): QueryBuilderPlan? {
+            val int = java.lang.Integer.TYPE
+            val m = methods.filter { method ->
+                val p = method.parameterTypes
+                p.size in 4..6 && p[0] == int && p[3] == Bundle::class.java &&
+                    ((p[1] == int && p[2] == Uri::class.java) ||
+                        (p.size == 4 && p[1] == Uri::class.java && p[2] == int)) &&
+                    (p.size < 5 || p[4] == Consumer::class.java) &&
+                    (p.size < 6 || !p[5].isPrimitive) && !method.returnType.isPrimitive
+            }.minByOrNull { if (it.parameterCount == 5) 0 else it.parameterCount } ?: return null
+            val p = m.parameterTypes
+            return QueryBuilderPlan(m, p.size, p.last() == Optional::class.java, p[1] == Uri::class.java)
+        }
 
         // ---- 反射结果缓存 ----------------------------------------------------
         // findMethodUp / findFieldUp / isFuseThread 都跑在每次拦截的热路径上（一次查询/插入
@@ -194,62 +204,21 @@ interface MediaProviderHooker {
         return null
     }
 
-    private fun resolveQueryBuilderMethod(thisObject: Any) {
-        if (isQueryBuilderResolved.get()) return
-        synchronized(MediaProviderHooker::class.java) {
-            if (isQueryBuilderResolved.get()) return
-            val clazz = thisObject.javaClass
-            // 必须向上查父类，否则 MediaProvider 重构后 getQueryBuilder 移到父类会漏掉
-            val methods = findMethodsUp(clazz, "getQueryBuilder")
-
-            val method = methods.find { m ->
-                val params = m.parameterTypes
-                params.size == 6 && params[2] == Uri::class.java && params[3] == Bundle::class.java
-            } ?: methods.find { m ->
-                val params = m.parameterTypes
-                params.size == 5 && params[2] == Uri::class.java && params[3] == Bundle::class.java
-            } ?: methods.find { m ->
-                val params = m.parameterTypes
-                params.size == 4 && (params[1] == Uri::class.java || params[2] == Uri::class.java)
-            }
-
-            method?.isAccessible = true
-            queryBuilderPlan = method?.let { m ->
-                val params = m.parameterTypes
-                QueryBuilderPlan(
-                    method = m,
-                    arity = params.size,
-                    optionalLast = params.size == 6 && params[5].name == "java.util.Optional",
-                    uriSecond = params.size == 4 && params[1] == Uri::class.java,
-                )
-            }
-            if (method != null) {
-                dlog("Resolved getQueryBuilder: $method")
-                // 只有解析成功才认定「已解析」：一次失败就置位会让本进程之后的每次查询
-                // 都拿不到 QueryBuilder，过滤只能永远走行级兜底
-                isQueryBuilderResolved.set(true)
-            } else if (!queryBuilderFailureLogged.get()) {
-                // 失败时打印所有候选签名，便于现场诊断；解析允许后续查询重试，日志不能跟着刷
-                queryBuilderFailureLogged.set(true)
-                L.e("MediaProviderHooker", "Failed to resolve getQueryBuilder on ${clazz.name}. Candidates:")
-                if (methods.isEmpty()) {
-                    L.e("MediaProviderHooker", "  (no getQueryBuilder found in class hierarchy)")
-                } else {
-                    methods.forEach { m ->
-                        val params = m.parameterTypes.joinToString(", ") { it.name }
-                        L.e("MediaProviderHooker", "  ${m.name}($params) declared in ${m.declaringClass.name}")
-                    }
-                }
-            }
-        }
+    private fun resolveQueryBuilderMethod(thisObject: Any): QueryBuilderPlan? {
+        val owner = thisObject.javaClass
+        builderPlans[owner]?.let { return it.orElse(null) }
+        val plan = builderPlan(findMethodsUp(owner, "getQueryBuilder"))
+        if (builderPlans.size >= CACHE_LIMIT) builderPlans.clear()
+        builderPlans[owner] = Optional.ofNullable(plan)
+        if (plan == null) L.e("MediaProviderHooker", "No compatible getQueryBuilder on "+owner.name)
+        return plan
     }
 
     fun callGetQueryBuilder(
         thisObject: Any, type: Int, table: Int, uri: Uri, query: Bundle,
         honoredArgs: java.util.function.Consumer<String>
     ): Any? {
-        resolveQueryBuilderMethod(thisObject)
-        val plan = queryBuilderPlan ?: return null
+        val plan = resolveQueryBuilderMethod(thisObject) ?: return null
         val m = plan.method
 
         return try {
@@ -273,8 +242,7 @@ interface MediaProviderHooker {
     fun callGetQueryBuilderDelete(
         thisObject: Any, type: Int, match: Int, uri: Uri, extras: Bundle
     ): Any? {
-        resolveQueryBuilderMethod(thisObject)
-        val plan = queryBuilderPlan ?: return null
+        val plan = resolveQueryBuilderMethod(thisObject) ?: return null
         val m = plan.method
 
         return try {
@@ -284,8 +252,8 @@ interface MediaProviderHooker {
                     if (plan.optionalLast) Optional.empty<Any>() else null
                 )
                 5 -> invokers.invokeOrigin(m, thisObject, type, match, uri, extras, null)
-                4 -> if (plan.uriSecond) invokers.invokeOrigin(m, thisObject, type, uri, match, null)
-                     else invokers.invokeOrigin(m, thisObject, type, match, uri, null)
+                4 -> if (plan.uriSecond) invokers.invokeOrigin(m, thisObject, type, uri, match, extras)
+                     else invokers.invokeOrigin(m, thisObject, type, match, uri, extras)
                 else -> null
             }
         } catch (t: Throwable) {
@@ -296,17 +264,8 @@ interface MediaProviderHooker {
     }
 
     fun XposedInterface.Chain.ensureMediaProvider() {
-        // 允许 MediaProvider 及其任何子类/父类继承链中的方法
-        // 不能用 require(declaringClass == ...) 精确匹配，因为不同 ROM 上
-        // queryInternal/insertFile/deleteInternal 可能在不同类中声明
-        val name = executable.declaringClass.name
-        if (name != "com.android.providers.media.MediaProvider" &&
-            !name.startsWith("com.android.providers.media.")
-        ) {
-            throw IllegalArgumentException(
-                "Expected MediaProvider but got ${executable.declaringClass.name}"
-            )
-        }
+        // attachInfo 已按 authority 筛选。厂商实现的声明类可能位于其它包。
+        require(thisObject is ContentProvider && executable.declaringClass.isInstance(thisObject))
     }
 
     /** 线程角色不随时间变化：首次探测后记住结果，之后只剩一次 ThreadLocal.get()。 */
@@ -355,34 +314,20 @@ interface MediaProviderHooker {
     val XposedInterface.Chain.callingPackage: String
         get() {
             ensureMediaProvider()
-            val thisObj = thisObject ?: return ""
-            return try {
-                val mCallingIdentityField = findFieldUp(thisObj.javaClass, "mCallingIdentity")
-                    ?: return ""
-                val threadLocal = mCallingIdentityField.get(thisObj) as ThreadLocal<*>
-                val identity = threadLocal.get()
-                if (identity == null) {
-                    L.e("QueryHooker", "mCallingIdentity ThreadLocal.get() returned null")
-                    ""
-                } else {
-                    // 走缓存的查找：每次查询/插入都会解析调用包名
-                    val getPackageName = findMethodUp(identity.javaClass, "getPackageName")
-                        ?: return ""
-                    val pkg = invokers.invokeOrigin(getPackageName, identity) as String
-                    // release 下 dlog 直接 return，但字符串拼接在调用点已经发生，这里短路掉
-                    if (L.isDebug) dlog("callingPackage resolved: $pkg")
-                    pkg
+            val provider = thisObject as ContentProvider
+            val pkg = try {
+                val field = findFieldUp(provider.javaClass, "mCallingIdentity")
+                val identity = (field?.get(provider) as? ThreadLocal<*>)?.get()
+                identity?.let { caller ->
+                    findMethodUp(caller.javaClass, "getPackageName")?.let {
+                        invokers.invokeOrigin(it, caller) as? String
+                    }
                 }
-            } catch (e: NoSuchFieldError) {
-                L.e("QueryHooker", "mCallingIdentity field not found on this Android version", e)
-                ""
-            } catch (e: ClassNotFoundException) {
-                L.e("QueryHooker", "mCallingIdentity class not found", e)
-                ""
-            } catch (e: Throwable) {
-                L.e("QueryHooker", "Unexpected error resolving callingPackage", e)
-                ""
+            } catch (t: Throwable) {
+                if (L.isDebug) dlog("Calling identity unavailable: $t")
+                null
             }
+            return pkg?.takeIf { it.isNotBlank() } ?: runCatching { provider.callingPackage }.getOrNull().orEmpty()
         }
 
     /**

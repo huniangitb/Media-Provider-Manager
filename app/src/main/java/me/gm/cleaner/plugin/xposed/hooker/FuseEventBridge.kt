@@ -16,6 +16,7 @@
 package me.gm.cleaner.plugin.xposed.hooker
 
 import android.content.Context
+import android.os.Build
 import android.provider.MediaStore
 import me.gm.cleaner.plugin.model.FuseEvent
 import me.gm.cleaner.plugin.model.ScanDebouncer
@@ -53,7 +54,7 @@ class FuseEventBridge(
     private val enabled: () -> Boolean,
     private val scanner: (String) -> Boolean = { scanPath(context, it) },
     private val clock: () -> Long = System::currentTimeMillis,
-    debounceMs: Long = ScanDebouncer.DEBOUNCE_MS,
+    private val debounceMs: Long = ScanDebouncer.DEBOUNCE_MS,
     private val minScanIntervalMs: Long = MIN_SCAN_INTERVAL_MS,
 ) : OnFuseEventListener {
 
@@ -83,6 +84,7 @@ class FuseEventBridge(
         private const val SUBSCRIBE_RETRY_MS = 5_000L
 
         private const val WORKER_IDLE_WAIT_MS = 500L
+        private const val STOP_TIMEOUT_MS = 500L
 
         /**
          * 真正触发扫描：`ContentResolver.call` 走的是和 `cmd content call` 相同的入口，
@@ -91,25 +93,48 @@ class FuseEventBridge(
          */
         fun scanPath(context: Context, path: String): Boolean = try {
             ScanOrigin.suppressed {
-                context.contentResolver.call(MediaStore.AUTHORITY, "scan_file", path, null) != null
+                val isQ = Build.VERSION.SDK_INT == Build.VERSION_CODES.Q
+                context.contentResolver.call(
+                    MediaStore.AUTHORITY, "scan_file",
+                    if (isQ) null else path,
+                    if (isQ) ScanHooker.scanExtras(path) else null,
+                ) != null
             }
         } catch (t: Throwable) {
             false
         }
     }
 
-    private val debouncer = ScanDebouncer(debounceMs = debounceMs)
-    private val queue = ArrayBlockingQueue<ByteArray>(EVENT_QUEUE_CAPACITY)
-    private val lock = Object()
+    // 旧线程可能卡在 ContentResolver.call 中超过 stop 的等待上限，不能复用队列与去抖状态。
+    private inner class Workers : OnFuseEventListener {
+        val debouncer = ScanDebouncer(debounceMs = debounceMs)
+        val queue = ArrayBlockingQueue<ByteArray>(EVENT_QUEUE_CAPACITY)
+        val lock = Object()
+        val threads = listOf(
+            Thread({ subscribeLoop() }, "mpm-fuse-subscribe"),
+            Thread({ eventLoop() }, "mpm-fuse-events"),
+            Thread({ scanLoop() }, "mpm-fuse-scan"),
+        )
+        val active: Boolean get() = workers === this
 
-    @Volatile private var running = false
+        override fun onFuseEvent(frame: ByteArray) {
+            if (!active) return
+            if (!queue.offer(frame)) {
+                queue.poll()
+                queue.offer(frame)
+                droppedCount.incrementAndGet()
+            }
+        }
+
+        override fun onFuseEventError(message: String) {
+            if (active) this@FuseEventBridge.onFuseEventError(message)
+        }
+    }
+
+    @Volatile private var workers: Workers? = null
     @Volatile private var lastFrameAt = 0L
     @Volatile private var lastScanAt = 0L
     @Volatile private var lastError: String = ""
-
-    private var subscribeThread: Thread? = null
-    private var eventThread: Thread? = null
-    private var scanThread: Thread? = null
 
     private val eventCount = AtomicLong()
     private val writeDoneCount = AtomicLong()
@@ -128,66 +153,51 @@ class FuseEventBridge(
         JSONObject().put("denied", org.json.JSONArray(deniedRecords.toList())).toString()
     }
 
-    val isRunning: Boolean get() = running
+    val isRunning: Boolean get() = workers != null
 
-    /** 按当前开关启动订阅（重复调用无副作用）。 */
+    @Synchronized
     fun start() {
-        synchronized(lock) {
-            if (running) return
-            if (!enabled()) {
-                if (L.isDebug) L.d("FuseEvent", "event scan disabled by preference")
-                return
-            }
-            running = true
-            lastFrameAt = 0L
-            subscribeThread = Thread(::subscribeLoop, "mpm-fuse-subscribe").apply {
-                isDaemon = true
-                start()
-            }
-            eventThread = Thread(::eventLoop, "mpm-fuse-events").apply {
-                isDaemon = true
-                start()
-            }
-            scanThread = Thread(::scanLoop, "mpm-fuse-scan").apply {
-                isDaemon = true
-                start()
-            }
+        if (isRunning || !enabled()) return
+        lastFrameAt = 0L
+        val next = Workers()
+        workers = next
+        try {
+            next.threads.forEach { it.isDaemon = true; it.start() }
+        } catch (t: Throwable) {
+            stop()
+            throw t
         }
     }
 
-    /** 停止订阅并清空待扫队列（热加载/关闭开关时调用）。 */
+    @Synchronized
     fun stop() {
-        synchronized(lock) {
-            if (!running) return
-            running = false
-        }
+        val previous = workers ?: return
+        workers = null
+        // JNI 注册唤醒 fd 后会检查中断位，覆盖 stop 恰好发生在进入 native 之前的窗口。
+        previous.threads.forEach { it.interrupt() }
         runCatching { NativeEventBridge.nativeStopEvents() }
-        queue.clear()
-        debouncer.clear()
-        listOf(subscribeThread, eventThread, scanThread).forEach { thread ->
-            runCatching { thread?.interrupt() }
+        val deadline = System.nanoTime() + STOP_TIMEOUT_MS * 1_000_000L
+        try {
+            for (thread in previous.threads) {
+                if (thread === Thread.currentThread()) continue
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) break
+                thread.join(remainingMs)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
-        subscribeThread = null
-        eventThread = null
-        scanThread = null
-        synchronized(lock) { lock.notifyAll() }
-        if (L.isDebug) L.d("FuseEvent", "event bridge stopped")
+        previous.queue.clear()
+        previous.debouncer.clear()
     }
 
-    /** 开关变化时调用：关闭就停，打开就订阅。 */
+    @Synchronized
     fun applyPreference() {
         if (enabled()) start() else stop()
     }
 
-    // ==================== native 回调（订阅线程） ====================
-
     override fun onFuseEvent(frame: ByteArray) {
-        // 只入队：这里阻塞会让 daemon 的 sendto EAGAIN，事件直接被丢
-        if (!queue.offer(frame)) {
-            queue.poll()
-            queue.offer(frame)
-            droppedCount.incrementAndGet()
-        }
+        workers?.onFuseEvent(frame)
     }
 
     override fun onFuseEventError(message: String) {
@@ -198,10 +208,11 @@ class FuseEventBridge(
 
     // ==================== 订阅线程 ====================
 
-    private fun subscribeLoop() {
-        while (running) {
+    private fun Workers.subscribeLoop() {
+        while (active) {
             try {
                 if (NativeEventBridge.ensureLoaded()) {
+                    if (!active || Thread.currentThread().isInterrupted) return
                     NativeEventBridge.nativeSubscribeEvents(this)
                 } else if (L.isDebug) {
                     L.d("FuseEvent", "libnsp_bridge unavailable, event channel skipped")
@@ -211,7 +222,7 @@ class FuseEventBridge(
                 errorCount.incrementAndGet()
                 if (L.isDebug) L.d("FuseEvent", "subscribe failed: ${t.message}")
             }
-            if (!running) break
+            if (!active) break
             // native 因 socket 错误返回：退避后再订阅，绝不忙等
             try {
                 Thread.sleep(SUBSCRIBE_RETRY_MS)
@@ -223,8 +234,8 @@ class FuseEventBridge(
 
     // ==================== 解析线程 ====================
 
-    private fun eventLoop() {
-        while (running) {
+    private fun Workers.eventLoop() {
+        while (active) {
             val frame = try {
                 queue.poll(1, java.util.concurrent.TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
@@ -245,7 +256,7 @@ class FuseEventBridge(
         }
     }
 
-    private fun handleEvent(event: FuseEvent) {
+    private fun Workers.handleEvent(event: FuseEvent) {
         eventCount.incrementAndGet()
         lastFrameAt = clock()
         when {
@@ -323,8 +334,8 @@ class FuseEventBridge(
 
     // ==================== 扫描线程 ====================
 
-    private fun scanLoop() {
-        while (running) {
+    private fun Workers.scanLoop() {
+        while (active) {
             val now = clock()
             val batch = debouncer.pollDue(now)
             if (batch != null) {
@@ -337,17 +348,18 @@ class FuseEventBridge(
                 try {
                     lock.wait(sleepMs)
                 } catch (_: InterruptedException) {
-                    // stop() 会置 running=false，循环条件收尾
+                    return
                 }
             }
         }
     }
 
-    private fun scanBatch(batch: ScanDebouncer.Batch) {
+    private fun Workers.scanBatch(batch: ScanDebouncer.Batch) {
+        val scannedParents = HashSet<String>()
         for (request in batch.requests) {
-            if (!running) return
+            if (!active) return
             if (request.scanParent) {
-                scanParentOf(request)
+                scanParentOf(request, scannedParents)
                 continue
             }
             val decision = try {
@@ -365,7 +377,7 @@ class FuseEventBridge(
                 if (L.isDebug) L.d("FuseEvent", "skip scan($reason): ${request.path}")
                 continue
             }
-            throttle()
+            if (!throttle()) return
             val ok = scanner(decision.path)
             scanCount.incrementAndGet()
             if (!ok) {
@@ -383,9 +395,10 @@ class FuseEventBridge(
      * 路径先按 QUERY 翻译（缓存命中就不发通讯），然后取父目录扫描；MediaProvider 扫目录时会
      * 发现「旧文件已不存在」，从而删掉幽灵行、同时索引改名后的新文件。
      */
-    private fun scanParentOf(request: ScanDebouncer.Request) {
+    private fun Workers.scanParentOf(request: ScanDebouncer.Request, scannedParents: MutableSet<String>) {
         val resolved = resolvePath(request)
         val dir = parentOf(resolved)
+        if (!scannedParents.add(dir)) return
         // 源路径就在存储根下时，它的父目录是整个外置存储：扫它等于全盘重建索引，
         // 为清掉一条幽灵行付这个代价不划算，交给系统自己的目录扫描。
         if (isStorageRootOrAbove(dir)) {
@@ -393,7 +406,7 @@ class FuseEventBridge(
             if (L.isDebug) L.d("FuseEvent", "scan parent skipped, storage root: $dir")
             return
         }
-        throttle()
+        if (!throttle()) return
         val ok = scanner(dir)
         scanCount.incrementAndGet()
         if (!ok) {
@@ -429,7 +442,8 @@ class FuseEventBridge(
     }
 
     /** 全局限速：两次扫描之间至少 [minScanIntervalMs]。 */
-    private fun throttle() {
+    private fun Workers.throttle(): Boolean {
+        if (!active) return false
         val now = clock()
         val wait = minScanIntervalMs - (now - lastScanAt)
         if (wait > 0) {
@@ -437,9 +451,12 @@ class FuseEventBridge(
                 Thread.sleep(wait)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
+                return false
             }
         }
+        if (!active) return false
         lastScanAt = clock()
+        return true
     }
 
     /**
@@ -481,8 +498,9 @@ class FuseEventBridge(
     // ==================== 诊断 ====================
 
     fun statusJson(): String = JSONObject().apply {
-        put("running", running)
-        put("connected", running && lastFrameAt > 0 && clock() - lastFrameAt <= HEARTBEAT_TIMEOUT_MS)
+        val current = workers
+        put("running", current != null)
+        put("connected", current != null && lastFrameAt > 0 && clock() - lastFrameAt <= HEARTBEAT_TIMEOUT_MS)
         put("events", eventCount.get())
         put("writeDone", writeDoneCount.get())
         put("writeDenied", writeDeniedCount.get())
@@ -492,8 +510,8 @@ class FuseEventBridge(
         put("scans", scanCount.get())
         put("skipped", skipCount.get())
         put("errors", errorCount.get())
-        put("queueDepth", queue.size)
-        put("pendingDirs", debouncer.pendingDirs())
+        put("queueDepth", current?.queue?.size ?: 0)
+        put("pendingDirs", current?.debouncer?.pendingDirs() ?: 0)
         put("lastError", lastError)
         put("cache", JSONObject(queryClient.cache.statsJson()))
     }.toString()

@@ -62,11 +62,11 @@ internal object QueryFilter {
     /**
      * 把 [templates] 编译成一条 SQL 条件；返回 null 表示「不需要过滤」。
      *
-     * [table] 来自 MediaProvider 的 matchUri，不同表的列能力不同（见 [capabilitiesFor]）。
+     * [table] 来自 MediaProvider 的 matchUri，不同表的列能力不同（见 [tableCapabilities]）。
      */
     fun build(templates: List<Template>, table: Int, packageName: String = ""): SqlSelection? {
         if (templates.isEmpty()) return null
-        val capabilities = capabilitiesFor(table)
+        val capabilities = tableCapabilities(table)
         // 未纳入映射的表（genres/albums/artists 等元数据表）：路径与媒体类型都表达不了。
         // 唯一能安全表达的是「全拒」语义（常量 false 对任何表都合法），而全拒只可能来自沙盒。
         if (capabilities == null) {
@@ -109,7 +109,8 @@ internal object QueryFilter {
             keep
         } else {
             Condition(
-                clause = "(${allows.clause}) OR (${keep.clause})",
+                clause = if (index == 0) "(${allows.clause}) OR (${keep.clause})"
+                    else "((${allows.clause}) OR (${keep.clause}))",
                 arguments = allows.arguments + keep.arguments,
             )
         }
@@ -163,13 +164,32 @@ internal object QueryFilter {
 
     /** 只有 FILES 这类「媒体类型写在 media_type 列里」的表才需要额外取这一列。 */
     fun needsMediaTypeColumn(table: Int): Boolean =
-        capabilitiesFor(table)?.mediaTypeStrategy == MediaTypeStrategy.COLUMN
+        tableCapabilities(table)?.mediaTypeStrategy == MediaTypeStrategy.COLUMN
 
     /**
-     * 与 [build] 同源的「这一行会不会被拦截」判断，供用量记录里的 shouldIntercept 样本使用。
+     * 查询投影里需要补充的列（按表能力，顺序固定：_data、mime_type、media_type）。
      *
-     * 注意：过滤已经下推到 SQL，主游标里只剩放行的行，被拦截的行必须靠这条判断反推。
-     * 这里刻意模仿 SQLite 的语义（LOWER 只折叠 ASCII、目录边界匹配），避免记录与 SQL 打架。
+     * 过滤、用量记录与反向重定向都要读 `_data`，媒体类型判定要读 `mime_type`
+     * （FILES 这种媒体类型写在列里的表还要 `media_type`）。但补列必须按表能力来：
+     * 元数据表（artists / albums / genres / volumes / scanner …）根本没有 `_data` 列，
+     * 补进去会让 provider 直接抛 "no such column: _data"（Android 16 的 music artist 表就是
+     * 这样），退化查询与行级兜底跟着一起失败，规则过滤整份丢掉。缩略图 / album art /
+     * playlist 表没有 `mime_type`，同理只补真有的列。
+     */
+    fun projectionExtras(table: Int): List<String> {
+        val capabilities = tableCapabilities(table) ?: return emptyList()
+        return buildList(3) {
+            if (capabilities.hasDataColumn) add(FileColumns.DATA)
+            if (capabilities.hasMimeTypeColumn) add(FileColumns.MIME_TYPE)
+            if (capabilities.mediaTypeStrategy == MediaTypeStrategy.COLUMN) add(FileColumns.MEDIA_TYPE)
+        }
+    }
+
+    /**
+     * 与 [build] 同源的「这一行会不会被拦截」判断，供**单行**采样使用。
+     *
+     * 逐行判定请改用 [rowFilter]：这里每次都重新编译整份规则，一行一次，大结果集上的成本
+     * 会是「行数 × 规则数」。保留这个名字是给调用方一次性的单行判断用的，语义完全一致。
      */
     fun rejectsSample(
         templates: List<Template>,
@@ -178,51 +198,149 @@ internal object QueryFilter {
         mimeType: String?,
         mediaType: Int?,
         packageName: String = "",
-    ): Boolean {
-        if (templates.isEmpty()) return false
-        val capabilities = capabilitiesFor(table)
-        // 未纳入映射的表表达不了路径与媒体类型，只剩沙盒的全拒语义
-        if (capabilities == null) return isSandboxEffective(templates)
-        val mediaTypeValue = mediaType ?: MimeUtils.resolveMediaType(mimeType)
+    ): Boolean = rowFilter(templates, table, packageName).rejects(data, mimeType, mediaType)
+
+    /**
+     * 编译一份可复用的逐行判定器。
+     *
+     * 规则编译（展开 `$package`、路径归一化成绝对路径、编译模式正则、去重、按作用域分组）与
+     * 具体行无关，[rowFilter] 时做一次，之后每行只是一次调用。原来 [rejectsSample] 每次判定
+     * 都把这一整套重做一遍：结果集一大，编译成本直接乘以行数。
+     *
+     * 判定语义与 [build] 的 SQL 条件同源：作用域顺序由高到低、allowPaths 优先、沙盒只挡非落点
+     * 行、permittedMediaTypes 与 filterPath 逐条裁决；NULL 的取舍见 [RowFilter.rejects]。
+     */
+    internal fun rowFilter(
+        templates: List<Template>,
+        table: Int,
+        packageName: String = "",
+    ): RowFilter {
+        val capabilities = tableCapabilities(table)
+        val sandboxEffective = sandboxEffective(templates)
+        // 未纳入映射的表（genres/albums/artists 等元数据表）表达不了路径与媒体类型，
+        // 只剩沙盒的全拒语义；没有模板时什么都不拒绝。
+        if (templates.isEmpty() || capabilities == null) {
+            return RowFilter(capabilities, sandboxEffective, false, emptyList(), emptyList())
+        }
         val globalSandboxOverridden = templates.sandboxDisabledByExplicitTemplate()
         val redirectTargets = compileRules(
             templates.flatMap { it.redirectRules.orEmpty().map { rule -> rule.target } },
             packageName,
         )
-        val rowPath = data ?: ""
-        val hasRowPath = data != null
         // 与 [build] 同一套作用域顺序：由高到低，第一个表态的作用域决定结果
-        for (scope in templates.scopedGroups()) {
-            val allowListed = capabilities.hasDataColumn && hasRowPath &&
-                    scope.any { it.allowPaths.orEmpty().anyMatches(rowPath, packageName) }
-            if (allowListed) return false
-            val globalScope = scope.any { it.applyToApp?.contains("*") == true }
-            if (scope.any { it.enableSandbox } && !(globalScope && globalSandboxOverridden) &&
-                (!hasRowPath || redirectTargets.none { matchesRule(it, rowPath) })
-            ) {
-                return true
-            }
-            val rejected = scope.any { template ->
-                val permitted = permittedTypes(template)
-                val typeRejected = when {
-                    permitted == null -> false
-                    capabilities.mediaTypeStrategy == MediaTypeStrategy.COLUMN ->
-                        mediaTypeValue !in permitted
-
-                    capabilities.mediaTypeStrategy == MediaTypeStrategy.FIXED -> {
-                        val fixedMediaType = capabilities.fixedMediaType
-                        fixedMediaType == null || fixedMediaType !in permitted
-                    }
-
-                    else -> false
-                }
-                typeRejected || (capabilities.hasDataColumn && hasRowPath &&
-                        template.filterPath.orEmpty().anyMatches(rowPath, packageName))
-            }
-            if (rejected) return true
+        val scopes = templates.scopedGroups().map { group ->
+            RowScope(
+                allows = if (capabilities.hasDataColumn) {
+                    compileRules(group.flatMap { it.allowPaths.orEmpty() }, packageName)
+                } else {
+                    emptyList()
+                },
+                hasSandbox = group.any { it.enableSandbox },
+                isGlobal = group.any { it.applyToApp?.contains("*") == true },
+                entries = group.map { template ->
+                    val permitted = permittedTypes(template)
+                    RowEntry(
+                        // 只有 COLUMN 策略的表才需要逐行比较媒体类型
+                        permittedTypes = permitted.takeIf {
+                            capabilities.mediaTypeStrategy == MediaTypeStrategy.COLUMN
+                        },
+                        // 固定媒体类型的表：「整张表都不在允许的类型里」编译期就能定下来
+                        rejectsAll = capabilities.mediaTypeStrategy == MediaTypeStrategy.FIXED &&
+                                permitted != null &&
+                                (capabilities.fixedMediaType == null ||
+                                        capabilities.fixedMediaType !in permitted),
+                        filters = if (capabilities.hasDataColumn) {
+                            compileRules(template.filterPath.orEmpty(), packageName)
+                        } else {
+                            emptyList()
+                        },
+                    )
+                },
+            )
         }
-        return false
+        return RowFilter(
+            capabilities, sandboxEffective, globalSandboxOverridden, redirectTargets, scopes,
+        )
     }
+
+    /**
+     * 一次编译、逐行复用的判定器（见 [rowFilter]）。
+     */
+    internal class RowFilter internal constructor(
+        private val capabilities: TableCapabilities?,
+        private val sandboxEffective: Boolean,
+        private val sandboxOverridden: Boolean,
+        private val redirectTargets: List<PathRule>,
+        private val scopes: List<RowScope>,
+    ) {
+        /** 这份规则集有没有可能拒绝任何行；false 时逐行判定可以整段跳过 */
+        val rejectsNothing: Boolean = if (capabilities == null) {
+            !sandboxEffective
+        } else {
+            scopes.none { scope ->
+                (scope.hasSandbox && !(scope.isGlobal && sandboxOverridden)) ||
+                        scope.entries.any { entry ->
+                            entry.rejectsAll || entry.permittedTypes != null || entry.filters.isNotEmpty()
+                        }
+            }
+        }
+
+        fun canEvaluate(dataIndex: Int, mediaTypeIndex: Int): Boolean = scopes.all { scope ->
+            (dataIndex >= 0 || (scope.allows.isEmpty() && scope.entries.none { it.filters.isNotEmpty() } &&
+                    !(scope.hasSandbox && redirectTargets.isNotEmpty()))) &&
+                (mediaTypeIndex >= 0 || scope.entries.none { it.permittedTypes != null })
+        }
+
+        /** 诊断样本允许从 MIME 推断类型。 */
+        fun rejects(data: String?, mimeType: String?, mediaType: Int?): Boolean =
+            rejectsRow(data, mediaType ?: MimeUtils.resolveMediaType(mimeType))
+
+        /** 实际过滤与 SQL IN 一致，NULL 不匹配任何媒体类型。 */
+        fun rejectsRow(data: String?, mediaTypeValue: Int?): Boolean {
+            if (rejectsNothing) return false
+            val caps = capabilities ?: return sandboxEffective
+            val hasRowPath = data != null
+            val rowPath = data.orEmpty()
+            for (scope in scopes) {
+                if (caps.hasDataColumn && hasRowPath &&
+                    scope.allows.any { matchesRule(it, rowPath) }
+                ) {
+                    return false
+                }
+                // 沙盒只挡非落点行：落点下的行属于 redirect 的正常落盘区
+                if (scope.hasSandbox && !(scope.isGlobal && sandboxOverridden) &&
+                    (!hasRowPath || redirectTargets.none { matchesRule(it, rowPath) })
+                ) {
+                    return true
+                }
+                val rejected = scope.entries.any { entry ->
+                    entry.rejectsAll ||
+                            (entry.permittedTypes != null && (mediaTypeValue == null || mediaTypeValue !in entry.permittedTypes)) ||
+                            (caps.hasDataColumn && hasRowPath &&
+                                    entry.filters.any { matchesRule(it, rowPath) })
+                }
+                if (rejected) return true
+            }
+            return false
+        }
+    }
+
+    /** 一个作用域（应用专属 / 全局）编译后的判定材料；内部结构，只在本文件里构造与使用 */
+    internal class RowScope(
+        val allows: List<PathRule>,
+        val hasSandbox: Boolean,
+        val isGlobal: Boolean,
+        val entries: List<RowEntry>,
+    )
+
+    /** 一个模板编译后的判定材料 */
+    internal class RowEntry(
+        /** COLUMN 策略下才算的媒体类型白名单；null = 不限制 */
+        val permittedTypes: List<Int>?,
+        /** 固定媒体类型的表「整张表都不允许」：编译期就能定的常量拒绝 */
+        val rejectsAll: Boolean,
+        val filters: List<PathRule>,
+    )
 
     /**
      * 沙盒是否生效，与 [Templates.applyTemplates] 共用同一份判定（[sandboxEffective]）：
@@ -259,7 +377,7 @@ internal object QueryFilter {
      * 字面路径按「目录及其子项」匹配；模式路径（`*` / `?` / `[...]`）按整条路径整体匹配，
      * 与 [RulePattern] 的 fnmatch 口径一致。SQL 侧字面路径用 LIKE、模式路径用 GLOB 表达。
      */
-    private class PathRule(val resolved: String, val glob: String?, val regex: Regex?)
+    internal class PathRule(val resolved: String, val glob: String?, val regex: Regex?)
 
     private fun compileRules(raws: List<String>, packageName: String): List<PathRule> =
         raws.mapNotNull { compileRule(it, packageName) }.distinctBy { it.resolved }
@@ -413,11 +531,19 @@ internal object QueryFilter {
         }
     }
 
-    private fun capabilitiesFor(table: Int): TableCapabilities? = when (table) {
+    /**
+     * 表能力：结果集里有哪些列、媒体类型怎么表达。
+     *
+     * null = 元数据表（genres / albums / artists / volumes / scanner …），既没有 _data 也没有
+     * media_type，路径与媒体类型都表达不了。补列前必须查这张表（见 [projectionExtras]），
+     * 否则会拼出 provider 直接拒绝的投影。
+     */
+    internal fun tableCapabilities(table: Int): TableCapabilities? = when (table) {
         MediaTables.FILES,
         MediaTables.FILES_ID,
         -> TableCapabilities(
             hasDataColumn = true,
+            hasMimeTypeColumn = true,
             mediaTypeStrategy = MediaTypeStrategy.COLUMN,
         )
 
@@ -435,7 +561,13 @@ internal object QueryFilter {
 
         MediaTables.AUDIO_PLAYLISTS,
         MediaTables.AUDIO_PLAYLISTS_ID,
-        -> TableCapabilities.fixed(MEDIA_TYPE_PLAYLIST)
+        // playlist 表有 _data，但没有 mime_type：补这一列会让 provider 抛 "no such column"
+        -> TableCapabilities(
+            hasDataColumn = true,
+            hasMimeTypeColumn = false,
+            mediaTypeStrategy = MediaTypeStrategy.FIXED,
+            fixedMediaType = MEDIA_TYPE_PLAYLIST,
+        )
 
         MediaTables.VIDEO_MEDIA,
         MediaTables.VIDEO_MEDIA_ID,
@@ -445,6 +577,7 @@ internal object QueryFilter {
         MediaTables.DOWNLOADS_ID,
         -> TableCapabilities(
             hasDataColumn = true,
+            hasMimeTypeColumn = true,
             mediaTypeStrategy = MediaTypeStrategy.UNSUPPORTED,
         )
 
@@ -457,7 +590,13 @@ internal object QueryFilter {
         MediaTables.AUDIO_ALBUMART,
         MediaTables.AUDIO_ALBUMART_ID,
         MediaTables.AUDIO_ALBUMART_FILE_ID,
-        -> TableCapabilities.fixed(MEDIA_TYPE_IMAGE)
+        // 缩略图与 album art 只有 image 语义（_data），没有 mime_type 列
+        -> TableCapabilities(
+            hasDataColumn = true,
+            hasMimeTypeColumn = false,
+            mediaTypeStrategy = MediaTypeStrategy.FIXED,
+            fixedMediaType = MEDIA_TYPE_IMAGE,
+        )
 
         else -> null
     }
@@ -543,21 +682,25 @@ internal object QueryFilter {
 
     private data class Condition(val clause: String, val arguments: List<String> = emptyList())
 
-    private data class TableCapabilities(
+    /** 表的列能力（见 [tableCapabilities]） */
+    internal data class TableCapabilities(
         val hasDataColumn: Boolean,
+        val hasMimeTypeColumn: Boolean,
         val mediaTypeStrategy: MediaTypeStrategy,
         val fixedMediaType: Int? = null,
     ) {
         companion object {
+            /** 媒体表（images / audio / video 视图族）：有 _data 与 mime_type，整表只有一种类型 */
             fun fixed(mediaType: Int) = TableCapabilities(
                 hasDataColumn = true,
+                hasMimeTypeColumn = true,
                 mediaTypeStrategy = MediaTypeStrategy.FIXED,
                 fixedMediaType = mediaType,
             )
         }
     }
 
-    private enum class MediaTypeStrategy {
+    internal enum class MediaTypeStrategy {
         /** 媒体类型写在 media_type 列里（FILES） */
         COLUMN,
 

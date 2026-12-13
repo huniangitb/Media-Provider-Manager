@@ -686,6 +686,112 @@ class QueryFilterTest {
             QueryFilter.build(mixed, MediaTables.FILES)!!.arguments,
         )
     }
+    // ------------------------------------------------ 表能力驱动的投影与逐行判定
+
+    @Test
+    fun projectionExtrasFollowTheTableCapabilities() {
+        // 只有真有的列才补：补错列会让 provider 抛 "no such column"
+        assertEquals(
+            listOf("_data", "mime_type", "media_type"),
+            QueryFilter.projectionExtras(MediaTables.FILES),
+        )
+        assertEquals(
+            listOf("_data", "mime_type"),
+            QueryFilter.projectionExtras(MediaTables.IMAGES_MEDIA),
+        )
+        assertEquals(
+            listOf("_data", "mime_type"),
+            QueryFilter.projectionExtras(MediaTables.DOWNLOADS),
+        )
+        assertEquals(
+            listOf("_data"),
+            QueryFilter.projectionExtras(MediaTables.IMAGES_THUMBNAILS),
+        )
+        assertEquals(
+            listOf("_data"),
+            QueryFilter.projectionExtras(MediaTables.AUDIO_PLAYLISTS),
+        )
+        // 元数据表一列都没有：Android 16 的 music artist 表加 _data 直接抛异常
+        assertEquals(emptyList<String>(), QueryFilter.projectionExtras(MediaTables.AUDIO_ARTISTS))
+        assertEquals(emptyList<String>(), QueryFilter.projectionExtras(MediaTables.AUDIO_GENRES))
+    }
+
+    @Test
+    fun rowFilterIsCompiledOnceAndReusedForEveryRow() {
+        val templates = listOf(template(filterPath = listOf("/storage/emulated/0/Private")))
+        val filter = QueryFilter.rowFilter(templates, MediaTables.FILES)
+
+        assertFalse(filter.rejectsNothing)
+        // 同一份编译结果上反复判定：结果必须稳定，且与一次性 rejectsSample 等价
+        repeat(5) { index ->
+            val hidden = "/storage/emulated/0/Private/$index.jpg"
+            assertTrue(filter.rejects(hidden, "image/jpeg", 1))
+            assertTrue(
+                QueryFilter.rejectsSample(templates, MediaTables.FILES, hidden, "image/jpeg", 1),
+            )
+            assertFalse(filter.rejects("/storage/emulated/0/DCIM/$index.jpg", "image/jpeg", 1))
+        }
+    }
+
+    @Test
+    fun rejectsNothingMarksFiltersThatCannotRejectAnyRow() {
+        // 没有拒绝规则：逐行判定可以整段跳过
+        assertTrue(QueryFilter.rowFilter(emptyList(), MediaTables.FILES).rejectsNothing)
+        assertTrue(
+            QueryFilter.rowFilter(
+                listOf(template(allowPaths = listOf("/storage/emulated/0/Public"))),
+                MediaTables.FILES,
+            ).rejectsNothing,
+        )
+        // 元数据表表达不了路径规则：不拒绝任何行
+        assertTrue(
+            QueryFilter.rowFilter(
+                listOf(template(filterPath = listOf("/storage/emulated/0/Private"))),
+                MediaTables.AUDIO_ARTISTS,
+            ).rejectsNothing,
+        )
+        assertFalse(
+            QueryFilter.rowFilter(listOf(template(enableSandbox = true)), MediaTables.FILES).rejectsNothing,
+        )
+    }
+
+    @Test
+    fun metadataTablesOnlyEnforceTheSandboxForRows() {
+        val filter = QueryFilter.rowFilter(listOf(template(enableSandbox = true)), MediaTables.AUDIO_ARTISTS)
+
+        assertFalse(filter.rejectsNothing)
+        // 没有 _data 列：沙盒的全拒语义照样成立
+        assertTrue(filter.rejects(null, null, null))
+        assertTrue(filter.rejects("/storage/emulated/0/a.jpg", "image/jpeg", 1))
+    }
+
+    @Test
+    fun nullMediaTypeIsResolvedFromTheMimeType() {
+        val filter = QueryFilter.rowFilter(
+            listOf(template(permittedMediaTypes = listOf(1))),
+            MediaTables.FILES,
+        )
+
+        // media_type 为 NULL（旧数据 / 列缺失）时按 mime_type 推导，不能混同 MEDIA_TYPE_NONE(0)
+        assertFalse(filter.rejects("/storage/emulated/0/a.jpg", "image/jpeg", null))
+        assertTrue(filter.rejects("/storage/emulated/0/a.mp4", "video/mp4", null))
+        // 真正的 0（确实不是媒体文件）仍按 0 判定
+        assertTrue(filter.rejects("/storage/emulated/0/a.bin", null, 0))
+    }
+
+    @Test
+    fun fixedMediaTypeTablesRejectAtCompileTime() {
+        val filter = QueryFilter.rowFilter(
+            listOf(template(permittedMediaTypes = listOf(3))),
+            MediaTables.IMAGES_MEDIA,
+        )
+
+        assertFalse(filter.rejectsNothing)
+        // 整张表都是 image：编译期就能定下「全拒」，不依赖行里的列
+        assertTrue(filter.rejects("/storage/emulated/0/a.jpg", "image/jpeg", 1))
+        assertTrue(filter.rejects(null, null, null))
+    }
+
     /** 顶层（括号外）出现 OR 说明条件没有被整体括起来，会被 SQL 的 AND 优先级拆开 */
     private fun hasTopLevelOr(clause: String): Boolean {
         var depth = 0
@@ -699,6 +805,27 @@ class QueryFilterTest {
             index++
         }
         return false
+    }
+
+    @Test fun globalAllowAndKeepAreGroupedInsideTheAppRestriction() {
+        val templates = listOf(
+            template(filterPath = listOf("Secret")),
+            template(applyToApp = listOf("*"), allowPaths = listOf("Public"), filterPath = listOf("Other")),
+        )
+        val sql = QueryFilter.build(templates, MediaTables.FILES)!!
+        assertFalse(hasTopLevelOr(sql.clause.removeSurrounding("(", ")")))
+        assertTrue(QueryFilter.rowFilter(templates, MediaTables.FILES).rejects("/storage/emulated/0/Secret/a", null, 1))
+    }
+
+    @Test fun enforcementRequiresRuleColumnsAndRejectsNullTypesLikeSql() {
+        val filter = QueryFilter.rowFilter(listOf(template(filterPath = listOf("Secret"),
+            permittedMediaTypes = listOf(0, 1))), MediaTables.FILES)
+        assertFalse(filter.canEvaluate(-1, 1))
+        assertFalse(filter.canEvaluate(1, -1))
+        assertTrue(filter.canEvaluate(1, 2))
+        assertTrue(filter.rejectsRow(null, null))
+        assertFalse(filter.rejectsRow(null, 0))
+        assertFalse(filter.rejectsRow(null, 1))
     }
 
     private fun template(

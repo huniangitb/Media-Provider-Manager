@@ -22,6 +22,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * P2b：通道熔断与失败语义（v5 R1/R2）。
@@ -61,6 +63,32 @@ class ScanQueryClientTest {
         val before = calls
         assertNull(c.query("/storage/emulated/0/Pictures/a.jpg", 1))
         assertEquals(before, calls)
+    }
+
+    @Test
+    fun `answer started before breaker opened cannot end cooldown`() {
+        val started = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val c = client { path, _, _ ->
+            if (path == "/slow") {
+                started.countDown()
+                if (resume.await(5, TimeUnit.SECONDS)) okJson else null
+            } else null
+        }
+        val slow = Thread { c.query("/slow", 1) }.apply { start() }
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            repeat(ScanQueryClient.FAILURE_THRESHOLD) { c.query("/failure", 1) }
+            assertFalse(c.available)
+        } finally {
+            resume.countDown()
+            slow.join(5000)
+        }
+        assertFalse(slow.isAlive)
+        assertTrue(c.statusJson().contains("\"answered\":1"))
+        assertFalse(c.available)
+        now += ScanQueryClient.COOLDOWN_MS
+        assertTrue(c.available)
     }
 
     @Test

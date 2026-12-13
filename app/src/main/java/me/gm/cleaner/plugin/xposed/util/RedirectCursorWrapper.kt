@@ -23,6 +23,22 @@ import android.provider.MediaStore.Files.FileColumns
 import me.gm.cleaner.plugin.model.PathMapping
 
 /**
+ * 结果集里 _data 列下标的缓存。
+ *
+ * 列名在结果集生命周期内不变，但「一个 _data 列都没有」也是合法结果：用 null 表示「还没算
+ * 过」，空集合表示「算过了，没有」。原来的 `emptySet` 哨兵把这两种情况混在一起，没有 _data
+ * 列的结果集（例如元数据表的投影）每次 getString / getBlob 都要重新扫一遍列名，还把整个
+ * 列名数组复制出来。
+ */
+internal class DataColumnIndexCache {
+    private var cached: Set<Int>? = null
+
+    /** [readColumnNames] 只在第一次取值时调用；读取失败（游标已关闭）按「没有 _data 列」缓存 */
+    fun get(readColumnNames: () -> Array<String>?): Set<Int> =
+        cached ?: RedirectCursorWrapper.dataColumnIndices(readColumnNames()).also { cached = it }
+}
+
+/**
  * CursorWrapper 重写 getString，对 _data 列应用反向路径重定向。
  *
  * 当远程配置定义了 redirect_rules（source → target），
@@ -42,19 +58,15 @@ class RedirectCursorWrapper(
     private val mappings: List<PathMapping>,
 ) : CursorWrapper(cursor) {
 
-    private var dataColumnIndices: Set<Int> = emptySet()
+    private val dataColumnCache = DataColumnIndexCache()
 
-    /** 按列名收集 _data 下标并缓存；列名在结果集生命周期内不变 */
-    private fun ensureDataColumnIndices(): Set<Int> {
-        if (dataColumnIndices.isEmpty()) {
-            val names = try {
-                columnNames
-            } catch (_: Throwable) {
-                null
-            }
-            dataColumnIndices = dataColumnIndices(names)
+    /** 按列名收集 _data 下标并缓存（「没有 _data 列」这个空结果同样缓存） */
+    private fun ensureDataColumnIndices(): Set<Int> = dataColumnCache.get {
+        try {
+            columnNames
+        } catch (_: Throwable) {
+            null
         }
-        return dataColumnIndices
     }
 
     override fun getString(columnIndex: Int): String? {

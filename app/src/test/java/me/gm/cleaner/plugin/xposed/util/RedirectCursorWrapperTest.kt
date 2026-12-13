@@ -33,4 +33,39 @@ class RedirectCursorWrapperTest {
         )
         assertEquals(emptySet<Int>(), RedirectCursorWrapper.dataColumnIndices(null))
     }
+
+    @Test
+    fun dataColumnIndicesAreComputedOnlyOncePerCursor() {
+        val cache = DataColumnIndexCache()
+        var reads = 0
+        val columnNames = { reads++; arrayOf("_id", "_data", "mime_type") }
+
+        assertEquals(linkedSetOf(1), cache.get(columnNames))
+        assertEquals(linkedSetOf(1), cache.get(columnNames))
+        assertEquals(linkedSetOf(1), cache.get(columnNames))
+        assertEquals(1, reads)
+    }
+
+    @Test
+    fun emptyIndexSetIsCachedToo() {
+        // 没有 _data 的结果集同样只算一次：否则每次 getString/getBlob 都要重新读列名
+        val cache = DataColumnIndexCache()
+        var reads = 0
+        val columnNames = { reads++; arrayOf("_id", "mime_type") }
+
+        assertEquals(emptySet<Int>(), cache.get(columnNames))
+        assertEquals(emptySet<Int>(), cache.get(columnNames))
+        assertEquals(1, reads)
+    }
+
+    @Test
+    fun nullColumnNamesAreCachedAsEmptySet() {
+        val cache = DataColumnIndexCache()
+        var reads = 0
+
+        // 读列名抛异常时调用方折成 null → 空集合，这个空结果也要被记住
+        assertEquals(emptySet<Int>(), cache.get { reads++; null })
+        assertEquals(emptySet<Int>(), cache.get { reads++; null })
+        assertEquals(1, reads)
+    }
 }

@@ -71,4 +71,15 @@ object MediaTables {
 
     const val DOWNLOADS = 800
     const val DOWNLOADS_ID = 801
+
+    internal fun promptsForDelete(match: Int): Boolean = when (match) {
+        IMAGES_MEDIA_ID, VIDEO_MEDIA_ID, AUDIO_MEDIA_ID -> true
+        else -> false
+    }
+
+    internal fun deletesFiles(match: Int): Boolean = when (match) {
+        IMAGES_MEDIA, VIDEO_MEDIA, AUDIO_MEDIA, FILES, DOWNLOADS, AUDIO_PLAYLISTS,
+        FILES_ID, DOWNLOADS_ID, AUDIO_PLAYLISTS_ID -> true
+        else -> promptsForDelete(match)
+    }
 }

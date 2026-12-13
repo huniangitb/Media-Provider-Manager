@@ -20,6 +20,7 @@ import me.gm.cleaner.plugin.model.ScanQueryCache
 import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.NativeQueryBridge
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * `nsp_fs_query` 客户端 + 熔断（FUSE-EVENTS.md v5 §4、§5 的 R1/R2）。
@@ -72,16 +73,18 @@ class ScanQueryClient(
     private var consecutiveFailures = 0
     private var openUntilMs = 0L
 
-    @Volatile private var queryCount = 0L
-    @Volatile private var answeredCount = 0L
-    @Volatile private var deniedCount = 0L
-    @Volatile private var busyCount = 0L
-    @Volatile private var failureCount = 0L
-    @Volatile private var lastReason: String = ""
-    @Volatile private var cacheHitCount = 0L
+    // 熔断前已发出的请求可能在冷却期间才返回，不能让旧答复重置新状态。
+    private var generation = 0L
+    private var queryCount = 0L
+    private var answeredCount = 0L
+    private var deniedCount = 0L
+    private var busyCount = 0L
+    private var failureCount = 0L
+    private var lastReason: String = ""
+    private val cacheHitCount = AtomicLong()
 
     /** 通道当前是否可用（熔断期内为 false）。 */
-    val available: Boolean get() = clock() >= openUntilMs
+    val available: Boolean get() = synchronized(lock) { clock() >= openUntilMs }
 
     /**
      * 查询一条路径。返回 null 表示**通道不可用**（超时/连不上/坏响应/熔断中），
@@ -95,25 +98,28 @@ class ScanQueryClient(
      */
     fun query(spath: String, uid: Int, timeoutMs: Int = this.timeoutMs): FuseQueryResult? {
         cache.get(spath, uid)?.let { cached ->
-            cacheHitCount++
+            cacheHitCount.incrementAndGet()
             return cached
         }
-        if (!available) return null
-        queryCount++
+        val startedIn = synchronized(lock) {
+            if (clock() < openUntilMs) return null
+            queryCount++
+            generation
+        }
         val raw = try {
             transport(spath, uid, timeoutMs)
         } catch (t: Throwable) {
             null
         }
         if (raw == null) {
-            onFailure("timeout")
+            onFailure(startedIn, "timeout")
             return null
         }
         val parsed = FuseQueryResult.parse(raw) ?: run {
-            onFailure("bad_response")
+            onFailure(startedIn, "bad_response")
             return null
         }
-        onAnswered(parsed)
+        onAnswered(startedIn, parsed)
         cache.put(spath, uid, parsed)
         return parsed
     }
@@ -124,44 +130,47 @@ class ScanQueryClient(
     /** 目录级失效（mkdir / rename 源目录）。 */
     fun invalidateTree(dir: String): Int = cache.invalidateTree(dir)
 
-    private fun onFailure(kind: String) {
-        failureCount++
-        lastReason = kind
+    private fun onFailure(startedIn: Long, kind: String) {
         synchronized(lock) {
-            consecutiveFailures++
-            if (consecutiveFailures >= failureThreshold) {
-                openUntilMs = clock() + cooldownMs
-                consecutiveFailures = 0
-                L.w("ScanQuery", "channel unavailable ($kind) ${failureThreshold}x, degrading to local rules for ${cooldownMs}ms")
-            }
+            failureCount++
+            if (startedIn != generation) return
+            lastReason = kind
+            if (++consecutiveFailures < failureThreshold) return
+            generation++
+            openUntilMs = clock() + cooldownMs
+            consecutiveFailures = 0
         }
+        L.w("ScanQuery", "channel unavailable ($kind) ${failureThreshold}x, degrading to local rules for ${cooldownMs}ms")
     }
 
-    private fun onAnswered(result: FuseQueryResult) {
-        answeredCount++
-        if (result.denied) deniedCount++
-        if (result.busy) busyCount++
-        lastReason = result.reason
+    private fun onAnswered(startedIn: Long, result: FuseQueryResult) {
         synchronized(lock) {
-            if (openUntilMs > 0L) {
-                L.w("ScanQuery", "channel recovered")
-            }
+            answeredCount++
+            if (result.denied) deniedCount++
+            if (result.busy) busyCount++
+            if (startedIn != generation) return
+            lastReason = result.reason
             consecutiveFailures = 0
+            if (openUntilMs == 0L) return
             openUntilMs = 0L
         }
+        L.w("ScanQuery", "channel recovered")
     }
 
     /** 设置页/诊断用的状态快照（JSON）。 */
     fun statusJson(): String = JSONObject().apply {
-        put("available", available)
-        put("cooldownRemainingMs", (openUntilMs - clock()).coerceAtLeast(0L))
-        put("queries", queryCount)
-        put("answered", answeredCount)
-        put("denied", deniedCount)
-        put("busy", busyCount)
-        put("failures", failureCount)
-        put("lastReason", lastReason)
-        put("cacheHits", cacheHitCount)
+        synchronized(lock) {
+            val now = clock()
+            put("available", now >= openUntilMs)
+            put("cooldownRemainingMs", (openUntilMs - now).coerceAtLeast(0L))
+            put("queries", queryCount)
+            put("answered", answeredCount)
+            put("denied", deniedCount)
+            put("busy", busyCount)
+            put("failures", failureCount)
+            put("lastReason", lastReason)
+        }
+        put("cacheHits", cacheHitCount.get())
         put("cache", JSONObject(cache.statsJson()))
     }.toString()
 }

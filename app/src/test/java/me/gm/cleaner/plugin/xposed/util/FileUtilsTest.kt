@@ -15,6 +15,13 @@ import java.nio.file.Files
  */
 class FileUtilsTest {
 
+    @Test
+    fun includesPublicDirectoriesWithoutHiddenEnvironmentField() {
+        assertTrue("Download" in FileUtils.standardDirs)
+        assertTrue("DCIM" in FileUtils.standardDirs)
+        assertTrue("Pictures" in FileUtils.standardDirs)
+    }
+
     // ------------------------------------------------------------ normalizePath
 
     @Test

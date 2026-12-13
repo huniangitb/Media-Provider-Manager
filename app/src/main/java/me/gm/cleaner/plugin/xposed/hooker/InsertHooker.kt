@@ -20,7 +20,6 @@ import android.content.ClipDescription
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.os.Environment
 import android.os.FileUtils
 import android.provider.MediaStore
@@ -35,7 +34,6 @@ import me.gm.cleaner.plugin.util.L
 import me.gm.cleaner.plugin.xposed.util.FileUtils as NspFileUtils
 import me.gm.cleaner.plugin.xposed.util.MimeUtils
 import java.io.File
-import java.util.*
 
 class InsertHooker(
     private val services: ServiceHolder,
@@ -43,9 +41,9 @@ class InsertHooker(
 ) : XposedInterface.Hooker, MediaProviderHooker {
     @Throws(Throwable::class)
     override fun intercept(chain: XposedInterface.Chain): Any? {
-        if (chain.isFuseThread || chain.isSystemCallingPackage) {
-            return chain.proceed()
-        }
+        if (chain.isFuseThread) return chain.proceed()
+        val callingPkg = chain.callingPackage
+        if (callingPkg in MediaTables.SYSTEM_CALLING_PACKAGES) return chain.proceed()
         /** ARGUMENTS */
         // 参数转储只在 debug 下做：每次 insert 都拼 N+1 个字符串、调 N+1 次 getArgs()
         if (L.isDebug) {
@@ -56,40 +54,11 @@ class InsertHooker(
             }
         }
 
-        val match = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chain.getArg(2) else chain.getArg(1)
-        } catch (t: Throwable) {
-            dlog("Error getting match arg: $t")
-            null
-        } as? Int ?: return chain.proceed()
-
-        val uri = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chain.getArg(3) else chain.getArg(2)
-        } catch (t: Throwable) {
-            dlog("Error getting uri arg: $t")
-            null
-        } as? Uri ?: return chain.proceed()
-
-        val extras = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chain.getArg(4) else Bundle.EMPTY
-        } catch (t: Throwable) {
-            dlog("Error getting extras arg: $t")
-            Bundle.EMPTY
-        } as Bundle
-
-        val values = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chain.getArg(5) else chain.getArg(3)
-        } catch (t: Throwable) {
-            dlog("Error getting values arg: $t")
-            null
-        } as? ContentValues ?: return chain.proceed()
-
-        val mediaType = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) chain.getArg(6) else chain.getArg(4)
-        } catch (t: Throwable) {
-            dlog("Error getting mediaType arg: $t")
-            return chain.proceed()
-        } as Int
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val args = chain.args
+        val match = args.getOrNull(if (modern) 2 else 1) as? Int ?: return chain.proceed()
+        val uri = args.getOrNull(if (modern) 3 else 2) as? Uri ?: return chain.proceed()
+        val values = args.getOrNull(if (modern) 5 else 3) as? ContentValues ?: return chain.proceed()
 
         // Android 16 compatibility: Skip if this is an Android/data directory operation
         val relativePath = values.getAsString(MediaStore.MediaColumns.RELATIVE_PATH)
@@ -109,12 +78,6 @@ class InsertHooker(
         /** RULES SNAPSHOT + FAST PATH */
         // 规则可能被热替换：一次拦截只取一份快照，过滤 / 只读 / 重定向共用，
         // 不再各自去查一次 LRU 缓存（每次查询都要抢同一把锁）。
-        val callingPkg = try {
-            chain.callingPackage
-        } catch (t: Throwable) {
-            dlog("Error getting calling package: $t")
-            ""
-        }
         val templates = service.ruleSp.templates
         val applicableTemplates = templates.getApplicableTemplates(callingPkg)
         val insertTemplates = templates.getFilteredTemplates(javaClass, callingPkg)
@@ -134,7 +97,12 @@ class InsertHooker(
         val thisObj = chain.thisObject ?: return chain.proceed()
         if (wasPathEmpty) {
             // Generate path when undefined
-            ensureUniqueFileColumns(service, thisObj, match, uri, values, mimeType)
+            try {
+                ensureUniqueFileColumns(service, thisObj, match, uri, values, mimeType)
+            } catch (t: Throwable) {
+                dlog("Cannot predict insert path: $t")
+                return chain.proceed()
+            }
         }
         val data = values.getAsString(MediaStore.MediaColumns.DATA)
         if (mimeType.isNullOrEmpty()) {
@@ -150,14 +118,14 @@ class InsertHooker(
         /** INTERCEPT */
         val shouldIntercept = insertRules.shouldIntercept(data, mimeType)
         if (shouldIntercept) {
-            return null
+            return rejectedInsertResult(Build.VERSION.SDK_INT)
         }
 
         // 只读路径检查：若 data 在 readOnlyPaths 中则拒绝写入
         if (!data.isNullOrEmpty()) {
             try {
                 if (applicableRules.isReadOnlyPath(data)) {
-                    return null
+                    return rejectedInsertResult(Build.VERSION.SDK_INT)
                 }
             } catch (_: Exception) {}
 
@@ -204,8 +172,7 @@ class InsertHooker(
     }
 
     private fun wasPathEmpty(values: ContentValues) =
-        !values.containsKey(MediaStore.MediaColumns.DATA)
-                || values.getAsString(MediaStore.MediaColumns.DATA).isEmpty()
+        values.getAsString(MediaStore.MediaColumns.DATA).isNullOrEmpty()
 
     private fun isAndroidDataOperation(relativePath: String?): Boolean {
         if (relativePath.isNullOrEmpty()) return false
@@ -341,7 +308,8 @@ class InsertHooker(
 
             val buildPath = findMethodUp(Environment::class.java, "buildPath", File::class.java, Array<String>::class.java)
                 ?: return
-            res = buildPath.invoke(null, res, arrayOf(relativePath as? String ?: "")) as File
+            val segments = androidQRelativePathSegments(relativePath) ?: return
+            res = buildPath.invoke(null, res, segments) as File
 
             val buildUniqueFile = findMethodUp(FileUtils::class.java, "buildUniqueFile", File::class.java, String::class.java, String::class.java)
                 ?: return
@@ -364,5 +332,16 @@ class InsertHooker(
 
     companion object {
         private const val DIRECTORY_THUMBNAILS = ".thumbnails"
+
+        internal fun rejectedInsertResult(sdkInt: Int): Any? =
+            if (sdkInt == Build.VERSION_CODES.Q) 0L else null
+
+        @Suppress("UNCHECKED_CAST")
+        internal fun androidQRelativePathSegments(sanitizedPath: Any?): Array<String>? =
+            when (sanitizedPath) {
+                is Array<*> -> if (sanitizedPath.isArrayOf<String>()) sanitizedPath as Array<String> else null
+                is String -> arrayOf(sanitizedPath)
+                else -> null
+            }
     }
 }

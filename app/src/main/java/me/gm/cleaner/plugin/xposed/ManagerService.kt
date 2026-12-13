@@ -19,7 +19,7 @@ package me.gm.cleaner.plugin.xposed
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
-import android.content.res.Resources
+
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.*
@@ -51,7 +51,7 @@ import org.json.JSONObject
 
 class ManagerService : IManagerService.Stub() {
     lateinit var classLoader: ClassLoader
-    lateinit var resources: Resources
+
     lateinit var context: Context
         private set
     private lateinit var database: MediaProviderRecordDatabase
@@ -140,9 +140,7 @@ class ManagerService : IManagerService.Stub() {
 
     /**
      * 事件补扫（P3）：订阅 \`nsp_fs_events\`，把 \`write_done\` 变成延迟扫描。
-     *
-     * 惰性创建：onCreate 时模块的 Resources 还没挂上，日志/字符串都不可用；
-     * 这里只依赖 context 与 [scanQuery]，可以安全地早建。
+     * 只依赖 context 和 scanQuery。
      */
     private var fuseEvents: FuseEventBridge? = null
 
@@ -230,16 +228,16 @@ class ManagerService : IManagerService.Stub() {
                 queryClient = scanQuery,
                 templates = { ruleSp.templates },
                 enabled = { fuseEventScanEnabled && scanRedirectEnabled },
-            ).also { it.start() }
-        }.onFailure { L.e("ManagerService", "Failed to start fuse event bridge", it) }
+            )
+            fuseEvents?.start()
+        }.onFailure {
+            runCatching { fuseEvents?.stop() }
+            fuseEvents = null
+            L.e("ManagerService", "Failed to start fuse event bridge", it)
+        }
     }
 
-    /**
-     * 用量记录开关。
-     *
-     * onCreate 时模块的 Resources 还没挂上（由 XposedInit 在 onCreate 之后赋值），
-     * 因此这里只能直接用键名；它必须与 R.string.usage_record_key 保持一致。
-     */
+    /** 与 R.string.usage_record_key 保持一致。 */
     private fun usageRecordPreferenceEnabled(): Boolean = try {
         rootSp.getBoolean(USAGE_RECORD_PREFERENCE_KEY, true)
     } catch (t: Throwable) {
@@ -263,8 +261,10 @@ class ManagerService : IManagerService.Stub() {
         runCatching { fuseEvents?.stop() }
         fuseEvents = null
 
-        recordWriter?.close()
+        val writer = recordWriter
         recordWriter = null
+        // 写者接管数据库之前若初始化中断，由这里释放数据库。
+        if (writer != null) writer.close() else if (::database.isInitialized) database.close()
 
         // 清理远程配置重试线程
         remoteConfigFetcher?.stop()

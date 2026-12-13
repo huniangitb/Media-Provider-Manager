@@ -18,6 +18,7 @@
  */
 
 #include <jni.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
 #include <stddef.h>
 #include <errno.h>
 #include <ctype.h>
@@ -748,7 +751,7 @@ Java_me_gm_cleaner_plugin_xposed_NativeConfigBridge_nativeStopSubscribe(
  * 三条硬约束（v5 §4.3 / §5）：
  *  - 每线程一条连接（daemon 侧 accept 上限 8）：懒建，超时/出错即断开，下次调用重连；
  *  - send 必须带 MSG_NOSIGNAL：对端已关闭时 SIGPIPE 会直接杀掉 MediaProvider 进程；
- *  - 2ms 预算：poll 超时立刻放弃并断开连接 —— 否则迟到的响应会被下一次请求读成自己的
+ *  - 建连、收发共用 2ms 预算，超时立即断开，否则迟到的响应会被下一次请求读成自己的
  *    结果（seq 校验是第二道保险）。
  */
 
@@ -765,10 +768,26 @@ static __thread int64_t t_query_backoff_until_ms = 0;
 static __thread int t_query_backoff_ms = 0;
 static __thread uint64_t t_query_seq = 0;
 
-static int64_t nsp_now_ms(void) {
+static int64_t nsp_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int64_t nsp_now_ms(void) {
+    return nsp_now_ns() / 1000000;
+}
+
+static int nsp_query_wait(int fd, short events, int64_t deadline_ns) {
+    struct pollfd p = { .fd = fd, .events = events };
+    for (;;) {
+        int64_t left = deadline_ns - nsp_now_ns();
+        if (left <= 0) return 0;
+        struct timespec timeout = { .tv_sec = left / 1000000000, .tv_nsec = left % 1000000000 };
+        int ready = ppoll(&p, 1, &timeout, NULL);
+        if (ready < 0 && errno == EINTR) continue;
+        return ready > 0 && (p.revents & events);
+    }
 }
 
 static void nsp_query_close(void) {
@@ -779,7 +798,7 @@ static void nsp_query_close(void) {
 }
 
 static int nsp_query_connect(void) {
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
@@ -788,6 +807,7 @@ static int nsp_query_connect(void) {
     addr.sun_path[0] = '\0';
     memcpy(addr.sun_path + 1, name, strlen(name));
     socklen_t len = (socklen_t) (offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
+    /* AF_UNIX 队列满时返回 EAGAIN，连接并未排队，直接降级以免空转。 */
     if (connect(fd, (struct sockaddr *) &addr, len) != 0) {
         close(fd);
         return -1;
@@ -832,6 +852,9 @@ Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
         JNIEnv *env, jclass clazz, jstring jspath, jint uid, jint timeout_ms) {
     (void) clazz;
     if (jspath == NULL) return NULL;
+    int64_t start_ns = nsp_now_ns();
+    int64_t deadline_ns = start_ns + (int64_t) (timeout_ms > 0 ? timeout_ms : 2) * 1000000;
+    if (start_ns / 1000000 < t_query_backoff_until_ms) return NULL;
     const char *spath = (*env)->GetStringUTFChars(env, jspath, NULL);
     if (spath == NULL) return NULL;
 
@@ -840,9 +863,8 @@ Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
     char esc[QUERY_REQ_MAX / 2];
     char resp[QUERY_RESP_MAX];
 
-    int64_t now = nsp_now_ms();
-    if (now < t_query_backoff_until_ms) goto done;
     if (nsp_json_escape(esc, sizeof esc, spath) < 0) goto done;
+    if (nsp_now_ns() >= deadline_ns) goto done;
 
     if (t_query_fd < 0) {
         t_query_fd = nsp_query_connect();
@@ -852,7 +874,7 @@ Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
                                  ? QUERY_BACKOFF_MIN_MS
                                  : (t_query_backoff_ms * 2 > QUERY_BACKOFF_MAX_MS
                                     ? QUERY_BACKOFF_MAX_MS : t_query_backoff_ms * 2);
-            t_query_backoff_until_ms = now + t_query_backoff_ms;
+            t_query_backoff_until_ms = nsp_now_ms() + t_query_backoff_ms;
             LOGD("query: connect failed, backoff %d ms", t_query_backoff_ms);
             goto done;
         }
@@ -868,27 +890,24 @@ Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
         nsp_query_close();
         goto done;
     }
-    if (send(t_query_fd, req, (size_t) len, MSG_NOSIGNAL) != len) {
-        LOGD("query: send failed: %s", strerror(errno));
-        nsp_query_close();
-        goto done;
+    /* SOCK_SEQPACKET 的请求必须整帧发送，不能把短写的尾部作为另一帧重发。 */
+    for (;;) {
+        if (nsp_now_ns() >= deadline_ns) goto failed;
+        ssize_t sent = send(t_query_fd, req, (size_t) len, MSG_NOSIGNAL);
+        if (sent == len) break;
+        if (sent >= 0) goto failed;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN || !nsp_query_wait(t_query_fd, POLLOUT, deadline_ns)) goto failed;
     }
 
-    struct pollfd p = { .fd = t_query_fd, .events = POLLIN, .revents = 0 };
-    int pr = poll(&p, 1, timeout_ms > 0 ? timeout_ms : 2);
-    if (pr <= 0) {
-        /* 超时必须断开：迟到的响应会让下一条请求读错结果 */
-        LOGD("query: poll timeout (%d ms)", timeout_ms);
-        nsp_query_close();
-        goto done;
+    ssize_t r;
+    for (;;) {
+        if (!nsp_query_wait(t_query_fd, POLLIN, deadline_ns)) goto failed;
+        r = recv(t_query_fd, resp, sizeof resp - 1, MSG_TRUNC);
+        if (r >= 0) break;
+        if (errno != EAGAIN && errno != EINTR) goto failed;
     }
-
-    ssize_t r = recv(t_query_fd, resp, sizeof resp - 1, 0);
-    if (r <= 0) {
-        LOGD("query: recv failed: %s", strerror(errno));
-        nsp_query_close();
-        goto done;
-    }
+    if (r == 0 || r >= (ssize_t) sizeof resp || nsp_now_ns() >= deadline_ns) goto failed;
     resp[r] = '\0';
 
     /* seq 回显校验：不匹配说明读到的是上一次超时请求的响应 */
@@ -896,11 +915,13 @@ Java_me_gm_cleaner_plugin_xposed_NativeQueryBridge_nativeQuery(
     snprintf(seq_pat, sizeof seq_pat, "\"seq\":%llu", seq);
     if (strstr(resp, seq_pat) == NULL) {
         LOGD("query: seq mismatch, dropping connection");
-        nsp_query_close();
-        goto done;
+        goto failed;
     }
     result = (*env)->NewStringUTF(env, resp);
+    goto done;
 
+failed:
+    nsp_query_close();
 done:
     (*env)->ReleaseStringUTFChars(env, jspath, spath);
     return result;
@@ -908,7 +929,7 @@ done:
 
 /* ─── FUSE 事件订阅（nsp_fs_events，FUSE-EVENTS.md v5 §3） ───
  * 语义是「阻塞订阅」：Kotlin 侧起一条专用线程调用，本函数在整条线程生命周期内
- * 收事件并通过回调交给 Kotlin；stop 时置位并关闭 socket 打断 poll。
+ * 收事件并通过回调交给 Kotlin；stop 写 eventfd 唤醒 poll，由订阅线程独自关闭两个 fd。
  *
  * 三个必须做对的细节：
  * 1) 客户端地址是**抽象**命名空间（sun_path[0]='\0'），reply 字段必须与它一致，
@@ -923,31 +944,33 @@ done:
 #define EVENTS_SUBSCRIBE_MAX 512
 #define EVENTS_RESUBSCRIBE_MS 15000
 
-static int g_events_running = 0; /* use __atomic_* for cross-thread access */
-static int g_events_sock = -1;   /* for interrupt by nativeStopEvents */
-static int g_events_counter = 0; /* unique reply address on rapid restart */
+static pthread_mutex_t g_events_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_events_wake = -1; /* 直到旧订阅清理完才允许下一次订阅。 */
+static unsigned g_events_counter = 0;
 
-static jclass g_on_fuse_event_class = NULL;
-static jmethodID g_on_fuse_event_mid = NULL;
-static jmethodID g_on_fuse_event_error_mid = NULL;
-
-static void events_dispatch_bytes(JNIEnv *env, jobject cb, const char *data, size_t len) {
-    if (g_on_fuse_event_mid == NULL) return;
+static void events_dispatch_bytes(JNIEnv *env, jobject cb, jmethodID method,
+                                  const char *data, size_t len) {
     jbyteArray arr = (*env)->NewByteArray(env, (jsize) len);
     if (arr == NULL) return;
     (*env)->SetByteArrayRegion(env, arr, 0, (jsize) len, (const jbyte *) data);
-    (*env)->CallVoidMethod(env, cb, g_on_fuse_event_mid, arr);
+    (*env)->CallVoidMethod(env, cb, method, arr);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     (*env)->DeleteLocalRef(env, arr);
 }
 
-static void events_dispatch_error(JNIEnv *env, jobject cb, const char *msg) {
-    if (g_on_fuse_event_error_mid == NULL) return;
-    jstring js = (*env)->NewStringUTF(env, msg);
-    if (js == NULL) return;
-    (*env)->CallVoidMethod(env, cb, g_on_fuse_event_error_mid, js);
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    (*env)->DeleteLocalRef(env, js);
+/* Kotlin 先 interrupt 再调用 nativeStopEvents。若 stop 早于 eventfd 发布，
+ * 此处仍能观察到中断。检查期间不能持有锁，避免执行 Java 代码时阻塞 stop。 */
+static int events_interrupted(JNIEnv *env) {
+    jclass cls = (*env)->FindClass(env, "java/lang/Thread");
+    if (!cls) return 1;
+    jmethodID current = (*env)->GetStaticMethodID(env, cls, "currentThread", "()Ljava/lang/Thread;");
+    if (!current) return 1;
+    jobject thread = (*env)->CallStaticObjectMethod(env, cls, current);
+    if ((*env)->ExceptionCheck(env) || !thread) return 1;
+    jmethodID interrupted = (*env)->GetMethodID(env, cls, "isInterrupted", "()Z");
+    if (!interrupted) return 1;
+    jboolean stopped = (*env)->CallBooleanMethod(env, thread, interrupted);
+    return (*env)->ExceptionCheck(env) || stopped;
 }
 
 JNIEXPORT void JNICALL
@@ -955,48 +978,34 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
         JNIEnv *env, jclass clazz, jobject listener) {
     (void) clazz;
     if (listener == NULL) return;
-    if (__sync_lock_test_and_set(&g_events_running, 1)) {
-        LOGD("events: already subscribed");
+    int wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (wake < 0) return;
+    pthread_mutex_lock(&g_events_lock);
+    if (g_events_wake >= 0) {
+        pthread_mutex_unlock(&g_events_lock);
+        close(wake);
         return;
     }
-    jobject cb = (*env)->NewGlobalRef(env, listener);
-    if (cb == NULL) {
-        __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-        return;
-    }
-    if (g_on_fuse_event_class == NULL) {
-        jclass local = (*env)->FindClass(env, "me/gm/cleaner/plugin/xposed/OnFuseEventListener");
-        if (local == NULL) {
-            LOGE("events: FindClass OnFuseEventListener failed");
-            (*env)->DeleteGlobalRef(env, cb);
-            __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-            return;
-        }
-        g_on_fuse_event_class = (jclass) (*env)->NewGlobalRef(env, local);
-        g_on_fuse_event_mid = (*env)->GetMethodID(env, g_on_fuse_event_class, "onFuseEvent", "([B)V");
-        g_on_fuse_event_error_mid = (*env)->GetMethodID(env, g_on_fuse_event_class,
-                                                        "onFuseEventError", "(Ljava/lang/String;)V");
-        (*env)->DeleteLocalRef(env, local);
-        if (g_on_fuse_event_mid == NULL) {
-            LOGE("events: GetMethodID onFuseEvent failed");
-            (*env)->DeleteGlobalRef(env, cb);
-            __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-            return;
-        }
-    }
+    g_events_wake = wake;
+    unsigned id = g_events_counter++;
+    pthread_mutex_unlock(&g_events_lock);
 
-    int sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int sock = -1;
+    if (events_interrupted(env)) goto done;
+    /* 回调只在本次 JNI 调用的当前线程上执行，局部引用在返回前一直有效。 */
+    jclass callback = (*env)->FindClass(env, "me/gm/cleaner/plugin/xposed/OnFuseEventListener");
+    if (!callback) goto done;
+    jmethodID method = (*env)->GetMethodID(env, callback, "onFuseEvent", "([B)V");
+    if (!method) goto done;
+
+    sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (sock < 0) {
         LOGE("events: socket failed: %s", strerror(errno));
-        (*env)->DeleteGlobalRef(env, cb);
-        __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-        return;
+        goto done;
     }
-    __atomic_store_n(&g_events_sock, sock, __ATOMIC_RELEASE);
 
     char reply[80];
-    snprintf(reply, sizeof reply, "nsp_fs_events.%d.%d", (int) getpid(),
-             __sync_fetch_and_add(&g_events_counter, 1));
+    snprintf(reply, sizeof reply, "nsp_fs_events.%d.%u", (int) getpid(), id);
 
     struct sockaddr_un local;
     memset(&local, 0, sizeof local);
@@ -1007,11 +1016,7 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
                                        strlen(local.sun_path + 1));
     if (bind(sock, (struct sockaddr *) &local, local_len) < 0) {
         LOGE("events: bind failed: %s", strerror(errno));
-        close(sock);
-        __atomic_store_n(&g_events_sock, -1, __ATOMIC_RELEASE);
-        (*env)->DeleteGlobalRef(env, cb);
-        __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-        return;
+        goto done;
     }
 
     struct sockaddr_un dest;
@@ -1030,11 +1035,7 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
                            reply);
     if (sub_len <= 0 || sub_len >= (int) sizeof sub) {
         LOGE("events: subscribe frame too long");
-        close(sock);
-        __atomic_store_n(&g_events_sock, -1, __ATOMIC_RELEASE);
-        (*env)->DeleteGlobalRef(env, cb);
-        __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-        return;
+        goto done;
     }
 
     int64_t last_frame_ms = nsp_now_ms();
@@ -1046,20 +1047,22 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
         LOGD("events: subscribed as %s", reply);
     }
 
-    while (__atomic_load_n(&g_events_running, __ATOMIC_ACQUIRE)) {
-        struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
-        int pr = poll(&p, 1, 1000);
-        int64_t now = nsp_now_ms();
-        if (pr < 0 && errno != EINTR) {
+    struct pollfd fds[] = { { .fd = sock, .events = POLLIN }, { .fd = wake, .events = POLLIN } };
+    for (;;) {
+        int pr = poll(fds, 2, 1000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
             LOGD("events: poll failed: %s", strerror(errno));
             break;
         }
-        if (pr > 0 && (p.revents & POLLIN)) {
+        if (fds[1].revents || (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+        int64_t now = nsp_now_ms();
+        if (fds[0].revents & POLLIN) {
             char buf[EVENTS_RECEIVE_MAX];
             ssize_t n = recv(sock, buf, sizeof buf - 1, 0);
             if (n > 0) {
                 last_frame_ms = now;
-                events_dispatch_bytes(env, cb, buf, (size_t) n);
+                events_dispatch_bytes(env, listener, method, buf, (size_t) n);
             } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 LOGD("events: recv failed: %s", strerror(errno));
                 break;
@@ -1081,18 +1084,22 @@ Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeSubscribeEvents(
         }
     }
 
-    int old_sock = __atomic_exchange_n(&g_events_sock, -1, __ATOMIC_ACQ_REL);
-    if (old_sock >= 0) close(old_sock);
-    (*env)->DeleteGlobalRef(env, cb);
-    __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-    LOGD("events: subscriber stopped");
+done:
+    if (sock >= 0) close(sock);
+    pthread_mutex_lock(&g_events_lock);
+    g_events_wake = -1;
+    close(wake);
+    pthread_mutex_unlock(&g_events_lock);
 }
 
 JNIEXPORT void JNICALL
 Java_me_gm_cleaner_plugin_xposed_NativeEventBridge_nativeStopEvents(JNIEnv *env, jclass clazz) {
     (void) env;
     (void) clazz;
-    __atomic_store_n(&g_events_running, 0, __ATOMIC_RELEASE);
-    int fd = __atomic_exchange_n(&g_events_sock, -1, __ATOMIC_ACQ_REL);
-    if (fd >= 0) close(fd); /* 从别的线程关闭：poll 立刻返回 EBADF，够用 */
+    pthread_mutex_lock(&g_events_lock);
+    if (g_events_wake >= 0) {
+        uint64_t signal = 1;
+        while (write(g_events_wake, &signal, sizeof signal) < 0 && errno == EINTR) {}
+    }
+    pthread_mutex_unlock(&g_events_lock);
 }
