@@ -86,6 +86,7 @@ private const val MEDIA_TYPE_PLAYLIST = 4
 @Composable
 fun CreateTemplateScreen(
     originalTemplateName: String? = null,
+    originalUserId: Int? = null,
     templateName: String? = null,
     hookOperation: List<String>? = null,
     packageNames: List<String>? = null,
@@ -201,6 +202,7 @@ fun CreateTemplateScreen(
                         originalName = originalTemplateName,
                         draft = draftToSave,
                         applyToApp = packageNames,
+                        originalUserId = originalUserId,
                     )
                     serializeLocalTemplates(merged)
                 }

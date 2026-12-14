@@ -357,11 +357,10 @@ class Templates(
          * 不参与作用域分组：它是给游标逐行改写用的展示映射，与裁决次序无关。
          */
         val reverseMappings: List<PathMapping> = templates.flatMap { template ->
-            template.redirectRules.orEmpty().map { rule ->
-                PathMapping(
-                    resolveRulePath(rule.target, packageName),
-                    resolveRulePath(rule.source, packageName),
-                )
+            template.redirectRules.orEmpty().mapNotNull { rule ->
+                val source = compileRedirect(resolveRulePath(rule.source, packageName))
+                val base = reverseBase(source) ?: return@mapNotNull null
+                PathMapping(resolveRulePath(rule.target, packageName), base)
             }
         }
 
@@ -466,8 +465,12 @@ class Templates(
                 var bestResult: String? = null
                 for (mapping in scope.redirects) {
                     val from = if (reverse) mapping.target else mapping.source
-                    val to = if (reverse) mapping.source else mapping.target
-                    val mapped = remapPath(path, from, to.resolved, guardIdempotent) ?: continue
+                    val to = if (reverse) {
+                        reverseBase(mapping.source) ?: continue
+                    } else {
+                        mapping.target.resolved
+                    }
+                    val mapped = remapPath(path, from, to, guardIdempotent) ?: continue
                     if (from.resolved.length > bestFromLength) {
                         bestFromLength = from.resolved.length
                         bestResult = mapped
@@ -509,6 +512,22 @@ class Templates(
             if (path.equals(source, ignoreCase = true)) return to
             if (!isUnderOrEqual(path, source)) return null
             return to + path.substring(source.length)
+        }
+
+        /**
+         * 反向改写的起点。
+         *
+         * 模式源本身不是一个目录（例如只匹配 mp3 的 /Download 规则），把它整串当落点的
+         * 「来源」会拼出带通配符的假路径；能还原的只有通配符之前的字面部分。
+         * 取不到可用的字面目录（通配符在头、或只剩根）时返回 null：这条规则没有可展示的反向映射。
+         */
+        private fun reverseBase(rule: CompiledRule): String? {
+            val base = if (rule.regex == null) {
+                rule.resolved
+            } else {
+                rule.resolved.substring(0, rule.literalPrefixLength.coerceIn(0, rule.resolved.length))
+            }
+            return base.trimEnd('/').takeIf { it.length > 1 && it.startsWith("/") }
         }
 
         /** [child] 是否等于 [parent] 或位于 [parent] 目录下（不区分大小写，按目录边界匹配） */

@@ -172,6 +172,35 @@ class RuleSnapshotTest {
         assertEquals("$root/DCIM/Keep/a.jpg", templates.reverseRedirect("$root/Private/Keep/a.jpg", pkg))
     }
 
+    /**
+     * 通配源的反向映射只取通配符之前的字面目录：把整条模式当目录会拼出
+     * 一条带通配符的假路径（字面目录上再接通配符和文件名），磁盘上并不存在。
+     */
+    @Test
+    fun wildcardSourceReversesToItsLiteralDirectory() {
+        val templates = load(PATTERN_REDIRECT)
+        val pkg = "com.app.a"
+
+        assertEquals(
+            listOf(PathMapping("$root/Vault", "$root/Download")),
+            templates.reverseRedirectMappings(pkg),
+        )
+        assertEquals("$root/Vault/a.mp3", templates.resolveRedirect("$root/Download/a.mp3", pkg))
+        assertEquals("$root/Download/a.mp3", templates.reverseRedirect("$root/Vault/a.mp3", pkg))
+    }
+
+    @Test
+    fun wildcardSourceAtStorageRootReversesToRoot() {
+        val templates = load(ROOT_PATTERN_REDIRECT)
+
+        assertEquals(
+            listOf(PathMapping("$root/Vault", "$root")),
+            templates.reverseRedirectMappings("com.app.a"),
+        )
+        assertEquals("$root/Vault/a.mp3", templates.resolveRedirect("$root/a.mp3", "com.app.a"))
+        assertEquals("$root/a.mp3", templates.reverseRedirect("$root/Vault/a.mp3", "com.app.a"))
+    }
+
     @Test
     fun nestedRedirectIsIdempotent() {
         val templates = load(NESTED_REDIRECT)
@@ -374,6 +403,28 @@ class RuleSnapshotTest {
                 "apply_to_app": ["*"],
                 "read_only_path": ["/DCIM/Keep"],
                 "redirect_rules": [{"source": "/DCIM/Keep", "target": "/Private/Keep"}]
+              }
+            ]
+        """
+
+        const val PATTERN_REDIRECT = """
+            [
+              {
+                "template_name": "pattern-redirect",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "redirect_rules": [{"source": "/Download/*.mp3", "target": "/Vault"}]
+              }
+            ]
+        """
+
+        const val ROOT_PATTERN_REDIRECT = """
+            [
+              {
+                "template_name": "root-pattern",
+                "hook_operation": ["query", "insert"],
+                "apply_to_app": ["*"],
+                "redirect_rules": [{"source": "/*.mp3", "target": "/Vault"}]
               }
             ]
         """

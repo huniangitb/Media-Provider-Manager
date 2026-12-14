@@ -407,7 +407,7 @@ class ManagerService : IManagerService.Stub() {
      * 同一个键——否则工作资料里同名同包的两段会互相顶掉。
      */
     private fun templateKey(obj: JSONObject): String {
-        val name = obj.optString("template_name")
+        val name = templateNameOf(obj)
         val raw = obj.opt("user_id")
         val userId = when {
             raw == null || raw == JSONObject.NULL -> Templates.ALL_USERS_USER_ID
@@ -416,6 +416,15 @@ class ManagerService : IManagerService.Stub() {
         }
         return "$name#$userId"
     }
+
+    /**
+     * 模板名（[TemplateCompat] 的键名别名一起认）。
+     *
+     * 只用 template_name 取值时，历史版本用 name 写下的段落会被当成「没有名字」而在合并里
+     * 整条丢掉——用户一保存，这些段就从本地文件里消失了。
+     */
+    private fun templateNameOf(obj: JSONObject): String =
+        obj.optString("template_name").ifEmpty { obj.optString("name") }
 
     /**
      * 合并本地配置与远程配置，返回 JSON 字符串。
@@ -444,7 +453,7 @@ class ManagerService : IManagerService.Stub() {
         val localByKey = mutableMapOf<String, JSONObject>()
         for (i in 0 until localArray.length()) {
             val obj = localArray.optJSONObject(i) ?: continue
-            if (obj.optString("template_name").isEmpty()) continue
+            if (templateNameOf(obj).isEmpty()) continue
             localByKey[templateKey(obj)] = obj
         }
 
@@ -453,7 +462,7 @@ class ManagerService : IManagerService.Stub() {
 
         for (i in 0 until remoteArray.length()) {
             val remoteObj = remoteArray.optJSONObject(i) ?: continue
-            if (remoteObj.optString("template_name").isEmpty()) continue
+            if (templateNameOf(remoteObj).isEmpty()) continue
             merged.put(remoteObj)
             localByKey.remove(templateKey(remoteObj))
         }

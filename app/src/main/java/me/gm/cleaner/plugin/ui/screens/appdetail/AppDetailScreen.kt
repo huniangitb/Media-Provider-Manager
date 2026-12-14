@@ -323,10 +323,15 @@ private fun updateTemplateApplyToApp(
     remove: Boolean,
 ) {
     val existingTemplates = Templates(binderViewModel.readTemplateSp()).values.toMutableList()
-    val index = existingTemplates.indexOfFirst { it.templateName == template.templateName }
+    // 同名不同用户是两条模板：只认名字与用户号都对上的那一段，并且从磁盘上的那一段
+    // 出发改 applyToApp，界面传进来的对象可能是合并过远程的副本
+    val index = existingTemplates.indexOfFirst {
+        it.templateName == template.templateName && it.userId == template.userId
+    }
     if (index == -1) return
 
-    val currentPackages = template.applyToApp?.toMutableList() ?: mutableListOf()
+    val stored = existingTemplates[index]
+    val currentPackages = stored.applyToApp?.toMutableList() ?: mutableListOf()
     if (remove) {
         currentPackages.remove(packageName)
     } else {
@@ -335,10 +340,9 @@ private fun updateTemplateApplyToApp(
         }
     }
 
-    val updatedTemplate = template.copy(
+    existingTemplates[index] = stored.copy(
         applyToApp = currentPackages.ifEmpty { null },
     )
-    existingTemplates[index] = updatedTemplate
 
     val json = me.gm.cleaner.plugin.model.Template.GSON.toJson(existingTemplates)
     binderViewModel.writeSp(TEMPLATE_PREFERENCES, json)

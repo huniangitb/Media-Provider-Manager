@@ -183,8 +183,9 @@ class JsonSharedPreferencesImpl : SharedPreferences {
                 
                 synchronized(editorLock) {
                     if (clear) {
-                        modified.clear()
-                        store.keys().forEach { remove(it) }
+                        // clear() 只清既有值：同一编辑器里之后 put 的项仍要落盘，不能连
+                        // modified 一起丢掉。键先取一份快照，避免边遍历边删。
+                        store.keys().asSequence().toList().forEach { store.remove(it) }
                         clear = false
                     }
 

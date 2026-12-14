@@ -79,6 +79,7 @@ object TemplateEditor {
         originalName: String?,
         draft: TemplateDraft,
         applyToApp: List<String>? = null,
+        originalUserId: Int? = null,
     ): List<Template> {
         require(canSave(draft)) { "Draft is not savable: " + validation(draft) }
         val template = draft.toTemplate(applyToApp)
@@ -86,14 +87,22 @@ object TemplateEditor {
             throw NameConflict()
         }
         if (originalName == null) return existing + template
-        val original = existing.firstOrNull { it.templateName == originalName }
-            ?: throw MissingTemplate()
-        return existing.map { current ->
-            if (current.templateName == originalName) {
-                template.copy(applyToApp = original.applyToApp)
-            } else {
-                current
-            }
+        // 同名不同用户是两条模板：只认「名 + 用户号」都对上的那一段
+        val index = existing.indexOfFirst {
+            it.templateName == originalName && it.userId == originalUserId
         }
+        if (index < 0) throw MissingTemplate()
+        val original = existing[index]
+        // 草稿只描述编辑器能改的字段：用户维、注入使能、沙盒是否段内显式写都留在原段上。
+        // 丢掉用户维等于把这一段改成全用户段，工作资料/应用分身的规则会互相顶掉；
+        // 丢掉注入使能则会让写过 OFF 的段在编辑后重新生效。
+        val saved = template.copy(
+            applyToApp = original.applyToApp,
+            injectEnable = original.injectEnable,
+            sandboxExplicit = original.sandboxExplicit,
+            userId = original.userId,
+        )
+        // 按位置替换：同名同用户键的段可能存在多条，按名字替换会连带改掉别的用户那一段
+        return existing.toMutableList().also { it[index] = saved }
     }
 }

@@ -73,9 +73,14 @@ internal class ConfigSubscriptionManager(
                                 RemoteConfigLogBuffer.log("Subscribe received: $json")
                                 // 推送载荷与 GET 一样不带全局开关，按 STATIC 的当前值补齐
                                 val switches = RemoteConfigFetcher.fetchGlobalSwitches()
-                                // 本地关掉「同步全局注入」时保留推送里的原值
-                                val injectOverride =
-                                    if (RemoteConfigFetcher.followGlobalInject) switches?.globalInject else null
+                                // 本地关掉「同步全局注入」时保留推送里的原值。
+                                // 这一轮没读到开关就沿用快照里的值：读不到不等于 ON，缺了这一步
+                                // 推送正文会按默认值补齐，与已知的 OFF 快照对不上
+                                val injectOverride = if (RemoteConfigFetcher.followGlobalInject) {
+                                    switches?.globalInject ?: store.switches?.globalInject
+                                } else {
+                                    null
+                                }
                                 val body = TemplateCompat.applyGlobalInject(json, injectOverride)
                                 when (store.offer(
                                     RemoteConfigStore.SOURCE_PUSH, body, switches, receivedAt

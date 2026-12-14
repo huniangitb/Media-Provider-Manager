@@ -117,6 +117,9 @@ class FuseEventBridge(
         )
         val active: Boolean get() = workers === this
 
+        /** 本轮的最后一帧时刻：旧的消费线程退出前后仍可能收到收尾帧，不能写进新一轮的状态 */
+        @Volatile var lastFrameAt = 0L
+
         override fun onFuseEvent(frame: ByteArray) {
             if (!active) return
             if (!queue.offer(frame)) {
@@ -132,7 +135,6 @@ class FuseEventBridge(
     }
 
     @Volatile private var workers: Workers? = null
-    @Volatile private var lastFrameAt = 0L
     @Volatile private var lastScanAt = 0L
     @Volatile private var lastError: String = ""
 
@@ -158,7 +160,6 @@ class FuseEventBridge(
     @Synchronized
     fun start() {
         if (isRunning || !enabled()) return
-        lastFrameAt = 0L
         val next = Workers()
         workers = next
         try {
@@ -500,7 +501,11 @@ class FuseEventBridge(
     fun statusJson(): String = JSONObject().apply {
         val current = workers
         put("running", current != null)
-        put("connected", current != null && lastFrameAt > 0 && clock() - lastFrameAt <= HEARTBEAT_TIMEOUT_MS)
+        put(
+            "connected",
+            current != null && current.lastFrameAt > 0 &&
+                clock() - current.lastFrameAt <= HEARTBEAT_TIMEOUT_MS
+        )
         put("events", eventCount.get())
         put("writeDone", writeDoneCount.get())
         put("writeDenied", writeDeniedCount.get())

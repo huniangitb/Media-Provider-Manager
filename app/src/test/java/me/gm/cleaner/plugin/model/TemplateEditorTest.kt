@@ -51,6 +51,47 @@ class TemplateEditorTest {
     }
 
     @Test
+    fun editingKeepsSegmentScopedFields() {
+        val remote = template("Photos").copy(
+            userId = 10,
+            injectEnable = false,
+            sandboxExplicit = true,
+        )
+        val result = TemplateEditor.save(listOf(remote), "Photos", draft("Photos"), originalUserId = 10)
+
+        val saved = result.single()
+        assertEquals(10, saved.userId)
+        assertEquals(false, saved.injectEnable)
+        assertEquals(true, saved.sandboxExplicit)
+    }
+
+    @Test
+    fun editingPicksTheSegmentOfTheGivenUser() {
+        val mine = template("Photos").copy(userId = 10)
+        val theirs = template("Photos").copy(userId = 20)
+        val result = TemplateEditor.save(
+            listOf(theirs, mine),
+            "Photos",
+            draft("Photos"),
+            originalUserId = 10,
+        )
+
+        // 同名的另一用户段原样保留，只替换被编辑那一段
+        assertEquals(theirs, result[0])
+        assertEquals(10, result[1].userId)
+    }
+
+    @Test
+    fun editingAnUnscopedSegmentLeavesUserScopedNamesakesUntouched() {
+        val theirs = template("Photos").copy(userId = 20)
+        val unscoped = template("Photos")
+        val result = TemplateEditor.save(listOf(theirs, unscoped), "Photos", draft("Photos"))
+
+        assertEquals(theirs, result[0])
+        assertEquals(unscoped.applyToApp, result[1].applyToApp)
+    }
+
+    @Test
     fun deletedTemplateCannotBeResurrectedByAnOldEditor() {
         assertThrows(TemplateEditor.MissingTemplate::class.java) {
             TemplateEditor.save(emptyList(), "deleted", draft("new"))

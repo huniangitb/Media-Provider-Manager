@@ -142,6 +142,7 @@ fun AppNavHost(
                     navController.navigate(
                         AppRoute.CreateTemplate(
                             originalTemplateName = template.templateName,
+                            originalUserId = template.userId,
                             templateName = template.templateName,
                             hookOperation = template.hookOperation,
                             packageNames = template.applyToApp,
@@ -193,9 +194,10 @@ fun AppNavHost(
                 onNavigateBack = { navController.popBackStack() },
                 onCreateTemplate = { navController.navigate(AppRoute.CreateTemplate()) },
                 onDeleteTemplate = { template ->
+                    // 只删被点的那一段：同名不同用户的段不是同一条模板，不能跟着一起消失
                     binderViewModel.writeTemplateSpAsync(
                         Template.GSON.toJson(
-                            localTemplateList.filterNot { it.templateName == template.templateName }
+                            localTemplateList.toMutableList().also { it.remove(template) }
                         )
                     )
                 },
@@ -203,6 +205,7 @@ fun AppNavHost(
                     navController.navigate(
                         AppRoute.CreateTemplate(
                             originalTemplateName = template.templateName,
+                            originalUserId = template.userId,
                             templateName = template.templateName,
                             hookOperation = template.hookOperation,
                             packageNames = template.applyToApp,
@@ -222,6 +225,7 @@ fun AppNavHost(
             val route = backStackEntry.toRoute<AppRoute.CreateTemplate>()
             CreateTemplateScreen(
                 originalTemplateName = route.originalTemplateName,
+                originalUserId = route.originalUserId,
                 templateName = route.templateName,
                 hookOperation = route.hookOperation,
                 packageNames = route.packageNames,
