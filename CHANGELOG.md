@@ -112,6 +112,7 @@
 
 ### 稳定性修复
 
+- 修复 Android 17 上无法读取已安装应用列表的问题。当前用户通过系统公开接口查询，跨用户查询兼容新版系统从父类继承的 `getList()` 方法。
 - `Templates` 解析期 `storagePathRegex` 初始化顺序导致的 NPE（会让所有模板被当作非法 JSON 清空）。
 - `Template.source` 为非空字段却被 Gson 反序列化为 null，导致任何 `copy()` 抛 NPE。
 - 用量记录页在包名解析失败（已卸载应用、root/shell 调用方）时崩溃。

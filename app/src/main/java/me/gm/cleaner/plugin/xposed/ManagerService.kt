@@ -512,6 +512,13 @@ class ManagerService : IManagerService.Stub() {
 
     override fun getInstalledPackages(userId: Int, flags: Int): ParceledListSlice<PackageInfo> {
         enforceCallerPermission()
+        // appUid 由 MediaProvider 的 Context 查询得到，和此处的 PackageManager 属于同一用户。
+        // 让系统自己解包，避免依赖 Android 17 起变化的 IPackageManager 返回类型。
+        if (userId == appUid / PER_USER_UID_RANGE) {
+            return ParceledListSlice(context.packageManager.getInstalledPackages(flags))
+        }
+
+        // 公开接口不能指定用户，跨用户请求仍须传入原始 userId。
         val getInstalledMethod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             packageManagerService.javaClass
                 .getDeclaredMethod("getInstalledPackages", Long::class.javaPrimitiveType, Int::class.javaPrimitiveType)
@@ -526,13 +533,7 @@ class ManagerService : IManagerService.Stub() {
             flagsArg,
             userId
         )
-        val getListMethod = parceledListSlice.javaClass
-            .getDeclaredMethod("getList")
-            .also { it.isAccessible = true }
-        val list = (getListMethod.invoke(parceledListSlice) as? List<*>)
-            ?.filterIsInstance<PackageInfo>()
-            .orEmpty()
-        return ParceledListSlice(list)
+        return ParceledListSlice(unpackPackageList(parceledListSlice))
     }
 
     override fun getPackageInfo(packageName: String, flags: Int, userId: Int): PackageInfo? {
@@ -892,6 +893,13 @@ class ManagerService : IManagerService.Stub() {
         /** 写者未就绪时返回的空游标列（MediaProviderRecord.convert 只要求 count==0）。 */
         private val EMPTY_RECORD_COLUMNS = arrayOf("id")
     }
+}
+
+/** Android 17 的 PackageInfoList 从父类继承 getList()，不能只找本类声明的方法。 */
+internal fun unpackPackageList(slice: Any?): List<PackageInfo> {
+    if (slice == null) return emptyList()
+    val getList = slice.javaClass.getMethod("getList").apply { isAccessible = true }
+    return (getList.invoke(slice) as List<*>).filterIsInstance<PackageInfo>()
 }
 
 /**
